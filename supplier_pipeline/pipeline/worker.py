@@ -4,7 +4,7 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from supplier_pipeline.agent.scraper import scrape_supplier_decision_makers
 from supplier_pipeline.clients.tenderbase import (
@@ -214,6 +214,13 @@ async def execute_pipeline_job(
                         saved_for_supplier.append(saved)
                         # Keep stored ContactRecord so outreach sees prior Sent/Skipped statuses.
                         outreach_items.append((supplier, saved))
+
+                    if trace.error is None and (
+                        isinstance(tb, LocalTenderBaseClient)
+                        or (supplier.sup_id.isdigit() and int(supplier.sup_id) > 0)
+                    ):
+                        processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
+                        await tb.mark_supplier_processed(supplier.sup_id, processed_code)
 
                     trace = trace.model_copy(update={"contacts": saved_for_supplier})
                     append_supplier_trace(settings.run_logs_dir, job_id, trace)

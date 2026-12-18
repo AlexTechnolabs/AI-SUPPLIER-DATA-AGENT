@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from supplier_pipeline.api.routes import create_router
 from supplier_pipeline.core.config import Settings, get_settings
@@ -43,6 +44,13 @@ def create_app(
                 shutdown_observability()
 
     fastapi_app = FastAPI(title="TenderBase Supplier Connect", lifespan=lifespan)
+    if allowed := cfg.parsed_allowed_origins():
+        fastapi_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
     fastapi_app.include_router(create_router(cfg, worker))
     return fastapi_app
 

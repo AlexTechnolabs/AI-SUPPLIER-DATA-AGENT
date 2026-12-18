@@ -7,19 +7,32 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
 from supplier_pipeline.core.config import Settings
 from supplier_pipeline.core.models import (
     ContactRecord,
+    OutreachStatus,
     OutreachTemplate,
     SupplierInput,
 )
 from supplier_pipeline.core.run_logger import utc_now_iso
 
 _DONE_STATUSES = {"Sent", "Skipped"}
+_STATUS_TO_CODE: dict[OutreachStatus, int] = {
+    "Pending": 0,
+    "Sent": 1,
+    "Skipped": 2,
+    "Failed": 3,
+}
+_CODE_TO_STATUS: dict[int, OutreachStatus] = {
+    0: "Pending",
+    1: "Sent",
+    2: "Skipped",
+    3: "Failed",
+}
 
 _DEFAULT_SUPPLIERS = [
     SupplierInput(
@@ -52,6 +65,12 @@ class TenderBaseClient(Protocol):
         self, supplier: SupplierInput, contact: ContactRecord
     ) -> OutreachTemplate:
         """Return personalized email and LinkedIn copy for the supplier/contact pair."""
+        ...
+
+    async def mark_supplier_processed(
+        self, sup_id: str, is_processed: Literal[0, 1, 2]
+    ) -> None:
+        """Set supplier isProcessed flag (0=No, 1=Yes, 2=Not Found)."""
         ...
 
 
@@ -107,10 +126,19 @@ class LocalTenderBaseClient:
                     CREATE TABLE IF NOT EXISTS suppliers (
                         sup_id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
-                        address TEXT NOT NULL DEFAULT ''
+                        address TEXT NOT NULL DEFAULT '',
+                        is_processed INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(suppliers)").fetchall()
+                }
+                if "is_processed" not in cols:
+                    conn.execute(
+                        "ALTER TABLE suppliers ADD COLUMN is_processed INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS supplier_contacts (
@@ -144,11 +172,13 @@ class LocalTenderBaseClient:
             if not self._db_path.exists():
                 raise
 
-    def _load_suppliers(self) -> list[SupplierInput]:
+    def _load_suppliers(self, *, only_unprocessed: bool = False) -> list[SupplierInput]:
+        query = "SELECT sup_id, name, address FROM suppliers"
+        if only_unprocessed:
+            query += " WHERE is_processed = 0"
+        query += " ORDER BY rowid ASC"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT sup_id, name, address FROM suppliers ORDER BY rowid ASC"
-            ).fetchall()
+            rows = conn.execute(query).fetchall()
         return [
             SupplierInput(sup_id=r["sup_id"], name=r["name"], address=r["address"])
             for r in rows
@@ -159,10 +189,22 @@ class LocalTenderBaseClient:
             rows = conn.execute("SELECT * FROM supplier_contacts ORDER BY id ASC").fetchall()
         return [_row_to_contact(r) for r in rows]
 
+    async def mark_supplier_processed(
+        self, sup_id: str, is_processed: Literal[0, 1, 2]
+    ) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE suppliers SET is_processed = ? WHERE sup_id = ?",
+                    (is_processed, sup_id),
+                )
+        except sqlite3.OperationalError:
+            pass
+
     async def fetch_pending_suppliers(
         self, page: int, page_size: int
     ) -> tuple[list[SupplierInput], bool]:
-        suppliers = self._load_suppliers()
+        suppliers = self._load_suppliers(only_unprocessed=True)
         contacts_by_sup: dict[str, list[ContactRecord]] = defaultdict(list)
         for row in self._load_contacts():
             contacts_by_sup[row.sup_id].append(row)
@@ -401,7 +443,7 @@ class LocalTenderBaseClient:
 
 
 class HttpTenderBaseClient:
-    """Live HTTP client for TenderBase's 3 REST endpoints."""
+    """Live HTTP client for TenderBase's REST endpoints."""
 
     def __init__(
         self,
@@ -409,14 +451,21 @@ class HttpTenderBaseClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = settings.tenderbase_base_url.rstrip("/")
+        self._origin = settings.tenderbase_origin.strip()
         self._supplier_list_path = settings.tenderbase_supplier_list_path
+        self._supplier_update_path = settings.tenderbase_supplier_update_path
         self._contact_upsert_path = settings.tenderbase_contact_upsert_path
         self._template_path = settings.tenderbase_template_path
         self._api_key = settings.tenderbase_api_key
         self._transport = transport
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self._origin:
+            headers["Origin"] = self._origin
         if self._api_key:
             headers["X-API-Key"] = self._api_key
         return headers
@@ -452,39 +501,116 @@ class HttpTenderBaseClient:
         assert last_exc is not None
         raise last_exc
 
-    # shortcut: placeholder TenderBase field mapping, update once live client API spec arrives
-    def _parse_supplier(self, raw: dict[str, Any]) -> SupplierInput:
+    def _parse_supplier(self, raw: dict[str, Any]) -> SupplierInput | None:
+        name = str(raw.get("supplierName") or "").strip()
+        if not name:
+            return None
+        address_parts = [
+            str(raw.get(field) or "").strip()
+            for field in (
+                "supplierAddress",
+                "supplierCity",
+                "supplierPostcode",
+                "supplierCountry",
+            )
+        ]
         return SupplierInput(
-            sup_id=str(raw.get("supID") or raw.get("sup_id") or ""),
-            name=str(raw["name"]),
-            address=str(raw.get("address") or ""),
+            sup_id=str(raw["supplierId"]),
+            name=name,
+            address=", ".join(part for part in address_parts if part),
         )
 
-    def _serialize_contact(self, contact: ContactRecord) -> dict[str, Any]:
-        return {
-            "supID": contact.sup_id,
-            "contact_person_name": contact.contact_person_name,
-            "designation": contact.designation,
-            "email": contact.email,
-            "linkedin": contact.linkedin,
-            "phone_no": contact.phone_no,
-            "email_sent_status": contact.email_sent_status,
-            "linkedin_connect_status": contact.linkedin_connect_status,
-            "created_date": contact.created_date,
-            "updated_date": contact.updated_date,
-        }
+    def _require_positive_int_id(self, raw_id: str) -> int:
+        try:
+            sup_int = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"TenderBase requires a positive integer supplierId, got {raw_id!r}"
+            ) from exc
+        if sup_int <= 0:
+            raise ValueError(
+                f"TenderBase requires a positive integer supplierId, got {raw_id!r}"
+            )
+        return sup_int
 
-    def _parse_contact(self, raw: dict[str, Any]) -> ContactRecord:
-        normalized = dict(raw)
-        if "supID" in normalized and "sup_id" not in normalized:
-            normalized["sup_id"] = normalized.pop("supID")
-        return ContactRecord.model_validate(normalized)
+    def _serialize_contact(
+        self, contact: ContactRecord, *, include_supplier_id: bool
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if include_supplier_id:
+            payload["supplierId"] = self._require_positive_int_id(contact.sup_id)
 
-    def _parse_template(self, raw: dict[str, Any]) -> OutreachTemplate:
+        if (contact.contact_person_name or "").strip():
+            payload["personName"] = contact.contact_person_name.strip()
+        if (contact.designation or "").strip():
+            payload["designation"] = contact.designation.strip()
+        if (contact.email or "").strip():
+            payload["email"] = contact.email.strip()
+        if (contact.phone_no or "").strip():
+            payload["phone"] = contact.phone_no.strip()
+        if (contact.linkedin or "").strip():
+            payload["linkedIn"] = contact.linkedin.strip()
+
+        payload["emailSend"] = _STATUS_TO_CODE[contact.email_sent_status]
+        payload["linkedInSend"] = _STATUS_TO_CODE[contact.linkedin_connect_status]
+        return payload
+
+    def _parse_contact(self, payload: Any, fallback_contact: ContactRecord) -> ContactRecord:
+        raw = (
+            payload["data"]
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            else payload
+        )
+        email_sent_status = _CODE_TO_STATUS.get(
+            int(raw.get("emailSend") if raw.get("emailSend") is not None else 0),
+            "Pending",
+        )
+        linkedin_connect_status = _CODE_TO_STATUS.get(
+            int(raw.get("linkedInSend") if raw.get("linkedInSend") is not None else 0),
+            "Pending",
+        )
+        return ContactRecord(
+            contact_id=(
+                int(raw["contactId"])
+                if raw.get("contactId") is not None
+                else fallback_contact.contact_id
+            ),
+            sup_id=str(raw.get("supplierId") or fallback_contact.sup_id),
+            contact_person_name=str(
+                raw.get("personName")
+                or raw.get("contactPerson")
+                or fallback_contact.contact_person_name
+            ),
+            designation=(
+                raw.get("designation")
+                if raw.get("designation") is not None
+                else fallback_contact.designation
+            ),
+            email=raw.get("email") if raw.get("email") is not None else fallback_contact.email,
+            linkedin=(
+                raw.get("linkedIn")
+                if raw.get("linkedIn") is not None
+                else fallback_contact.linkedin
+            ),
+            phone_no=(
+                raw.get("phone") if raw.get("phone") is not None else fallback_contact.phone_no
+            ),
+            email_sent_status=email_sent_status,
+            linkedin_connect_status=linkedin_connect_status,
+            created_date=raw.get("createdAt") or fallback_contact.created_date,
+            updated_date=raw.get("updatedAt") or fallback_contact.updated_date,
+        )
+
+    def _parse_template(self, payload: Any) -> OutreachTemplate:
+        data = (
+            payload["data"]
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            else payload
+        )
         return OutreachTemplate(
-            email_subject=str(raw["email_subject"]),
-            email_body=str(raw["email_body"]),
-            linkedin_message=str(raw["linkedin_message"]),
+            email_subject=str(data["email"]["subject"]),
+            email_body=str(data["email"]["body"]),
+            linkedin_message=str(data["linkedIn"]["message"]),
         )
 
     async def fetch_pending_suppliers(
@@ -493,37 +619,55 @@ class HttpTenderBaseClient:
         resp = await self._request_with_retry(
             "GET",
             self._supplier_list_path,
-            params={"page": page, "page_size": page_size},
+            params={"page": page, "perPage": min(page_size, 500)},
         )
-        data = resp.json()
-        if isinstance(data, list):
-            return [self._parse_supplier(item) for item in data], False
-        items = data.get("suppliers") or data.get("items") or data.get("data") or []
-        has_more = bool(data.get("has_more", False))
-        return [self._parse_supplier(item) for item in items], has_more
+        payload = resp.json()
+        items = payload.get("data") or []
+        pagination = payload.get("pagination") or {}
+        parsed = [sup for item in items if (sup := self._parse_supplier(item)) is not None]
+        has_more = bool(items) and int(pagination.get("page", page)) < int(
+            pagination.get("total_pages", page)
+        )
+        return parsed, has_more
 
     async def upsert_supplier_contact(self, contact: ContactRecord) -> ContactRecord:
-        resp = await self._request_with_retry(
-            "POST",
-            self._contact_upsert_path,
-            json_body=self._serialize_contact(contact),
-        )
-        return self._parse_contact(resp.json())
+        if contact.contact_id is None:
+            resp = await self._request_with_retry(
+                "POST",
+                self._contact_upsert_path,
+                json_body=self._serialize_contact(contact, include_supplier_id=True),
+            )
+        else:
+            resp = await self._request_with_retry(
+                "PUT",
+                f"{self._contact_upsert_path.rstrip('/')}/{contact.contact_id}",
+                json_body=self._serialize_contact(contact, include_supplier_id=False),
+            )
+        return self._parse_contact(resp.json(), contact)
 
     async def fetch_outreach_templates(
         self, supplier: SupplierInput, contact: ContactRecord
     ) -> OutreachTemplate:
+        raw_name = (contact.contact_person_name or "").strip()
+        contact_name = (
+            raw_name if raw_name and raw_name.lower() != "not found" else supplier.name.strip()
+        )[:100]
         resp = await self._request_with_retry(
             "POST",
             self._template_path,
-            json_body={
-                "supID": supplier.sup_id,
-                "supplier_name": supplier.name,
-                "contact_person_name": contact.contact_person_name,
-                "designation": contact.designation or "",
-            },
+            json_body={"contactName": contact_name},
         )
         return self._parse_template(resp.json())
+
+    async def mark_supplier_processed(
+        self, sup_id: str, is_processed: Literal[0, 1, 2]
+    ) -> None:
+        sup_int = self._require_positive_int_id(sup_id)
+        await self._request_with_retry(
+            "PUT",
+            f"{self._supplier_update_path.rstrip('/')}/{sup_int}",
+            json_body={"isProcessed": is_processed},
+        )
 
 
 def create_tenderbase_client(settings: Settings) -> TenderBaseClient:

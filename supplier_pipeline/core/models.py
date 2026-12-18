@@ -36,6 +36,7 @@ class SupplierResearchResult(BaseModel):
 class ContactRecord(BaseModel):
     """Row contract matching TenderBase `supplier_contacts` (1-to-many per `sup_id`)."""
 
+    contact_id: int | None = None
     sup_id: str
     contact_person_name: str
     designation: str | None = None

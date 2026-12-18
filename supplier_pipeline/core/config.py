@@ -17,8 +17,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # API auth & run telemetry
-    api_secret_key: str = ""
+    # API access & run telemetry
+    allowed_origins: str = ""
     run_logs_dir: Path = Path("logs/runs")
     dry_run: bool = False
 
@@ -46,24 +46,27 @@ class Settings(BaseSettings):
     # TenderBase client APIs (3 endpoints)
     tenderbase_use_mock: bool = True
     tenderbase_local_dir: Path = Path("data/local_tenderbase")
-    tenderbase_base_url: str = "https://api.tenderbase.example.com"
+    tenderbase_base_url: str = "https://tenderbase.co.uk"
+    tenderbase_origin: str = ""
     tenderbase_api_key: str = ""
-    tenderbase_supplier_list_path: str = "/api/suppliers/pending"
-    tenderbase_contact_upsert_path: str = "/api/suppliers/contacts"
-    tenderbase_template_path: str = "/api/templates/outreach"
+    tenderbase_supplier_list_path: str = "/api/suppliers"
+    tenderbase_supplier_update_path: str = "/api/supplier"
+    tenderbase_contact_upsert_path: str = "/api/supplier/contacts"
+    tenderbase_template_path: str = "/api/templates"
     tenderbase_page_size: int = Field(default=50, ge=1)
 
-    # Gmail dual mode
-    gmail_mode: Literal["smtp", "oauth2"] = "smtp"
+    # Gmail mode: "smtp", "oauth2", or "unipile"
+    gmail_mode: Literal["smtp", "oauth2", "unipile"] = "smtp"
     gmail_user: str = ""
     gmail_app_password: str = ""
     gmail_oauth_credentials_file: Path = Path("secrets/credentials.json")
     gmail_oauth_token_file: Path = Path("secrets/token.json")
 
-    # Unipile LinkedIn (Workflow 2)
+    # Unipile LinkedIn & Email (Workflow 2)
     unipile_dsn: str = "https://api44.unipile.com:13443"
     unipile_api_key: str = ""
     unipile_account_id: str = ""
+    unipile_email_account_id: str = ""
 
     # Outreach pacing & safety
     outreach_min_delay_sec: int = Field(default=180, ge=0)
@@ -75,6 +78,14 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
+
+    def parsed_allowed_origins(self) -> list[str]:
+        """Return normalized lowercase allowed origin strings without trailing slashes."""
+        return [
+            item.strip().rstrip("/").lower()
+            for item in self.allowed_origins.split(",")
+            if item.strip()
+        ]
 
     @model_validator(mode="after")
     def _validate_delay_range(self) -> "Settings":

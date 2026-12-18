@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 
-from supplier_pipeline.api.auth import make_api_key_dependency
+from supplier_pipeline.api.auth import make_origin_dependency
 from supplier_pipeline.core.config import Settings
 from supplier_pipeline.core.models import (
     JobAcceptedResponse,
@@ -40,7 +40,7 @@ def _enqueue_job(
 def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
     """Build the FastAPI router bound to Settings and the sequential PipelineWorker."""
     router = APIRouter()
-    require_api_key = make_api_key_dependency(cfg)
+    require_origin = make_origin_dependency(cfg)
 
     @router.get("/health")
     async def health() -> dict[str, object]:
@@ -55,7 +55,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         "/run-supplier-pipeline",
         status_code=status.HTTP_202_ACCEPTED,
         response_model=JobAcceptedResponse,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_origin)],
     )
     async def run_supplier_pipeline(
         req: Annotated[PipelineRequest | None, Body()] = None,
@@ -66,7 +66,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         "/run-scraper",
         status_code=status.HTTP_202_ACCEPTED,
         response_model=JobAcceptedResponse,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_origin)],
     )
     async def run_scraper_only(
         req: Annotated[ScraperRequest | None, Body()] = None,
@@ -78,7 +78,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         "/run-outreach",
         status_code=status.HTTP_202_ACCEPTED,
         response_model=JobAcceptedResponse,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_origin)],
     )
     async def run_outreach_only(
         req: Annotated[OutreachRequest | None, Body()] = None,
@@ -115,7 +115,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
     @router.get(
         "/status/{job_id}",
         response_model=JobStatusResponse,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_origin)],
     )
     async def get_job_status(job_id: str) -> JobStatusResponse:
         try:

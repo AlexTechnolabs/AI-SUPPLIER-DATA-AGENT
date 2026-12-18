@@ -22,6 +22,7 @@ _LINKEDIN_IN_RE = re.compile(
     r"https?://(?:[\w-]+\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+",
     re.IGNORECASE,
 )
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?){2,4}\d{3,4}")
 _STRIP_HTML_BLOCKS_RE = re.compile(
     r"<(?:script|style|svg|noscript)\b[^>]*>.*?</(?:script|style|svg|noscript)>|<!--.*?-->",
@@ -105,8 +106,10 @@ async def _fetch_raw_html_contact_text(http_client: httpx.AsyncClient, url: str)
     return " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
 
 
-def extract_contact_hints(text: str, extra_text: str = "") -> str:
-    """Prepend regex-extracted personal emails, LinkedIn /in/ links, and phones before slicing."""
+def extract_contact_items(
+    text: str, extra_text: str = ""
+) -> tuple[list[str], list[str], list[str]]:
+    """Extract unique personal emails, LinkedIn /in/ URLs, and formatted phone numbers."""
     combined = f"{extra_text}\n{text}" if extra_text else text
     personal_emails: list[str] = []
     for raw_email in EMAIL_RE.findall(combined):
@@ -120,11 +123,24 @@ def extract_contact_hints(text: str, extra_text: str = "") -> str:
         if norm_li and norm_li not in linkedin_urls:
             linkedin_urls.append(norm_li)
 
+    # Strip URLs first and require formatted 10-15 digit numbers so URL slugs/IDs aren't matched.
+    phone_source = _URL_RE.sub(" ", combined)
     phones: list[str] = []
-    for raw_phone in _PHONE_RE.findall(combined):
+    for raw_phone in _PHONE_RE.findall(phone_source):
         cleaned_phone = " ".join(raw_phone.split())
-        if len(re.sub(r"\D", "", cleaned_phone)) >= 7 and cleaned_phone not in phones:
+        digits = re.sub(r"\D", "", cleaned_phone)
+        has_phone_format = cleaned_phone.startswith("+") or any(
+            sep in cleaned_phone for sep in (" ", "-", ".", "(", ")")
+        )
+        if 10 <= len(digits) <= 15 and has_phone_format and cleaned_phone not in phones:
             phones.append(cleaned_phone)
+
+    return personal_emails, linkedin_urls, phones
+
+
+def extract_contact_hints(text: str, extra_text: str = "") -> str:
+    """Prepend regex-extracted personal emails, LinkedIn /in/ links, and phones before slicing."""
+    personal_emails, linkedin_urls, phones = extract_contact_items(text, extra_text=extra_text)
 
     hints: list[str] = []
     if personal_emails:
@@ -215,6 +231,11 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
         headers["Authorization"] = f"Bearer {deps.settings.jina_api_key}"
 
     raw_html_text = await _fetch_raw_html_contact_text(deps.http_client, clean_url)
+    if not raw_html_text and clean_url.startswith("https://"):
+        raw_html_text = await _fetch_raw_html_contact_text(
+            deps.http_client,
+            f"http://{clean_url[len('https://'):]}",
+        )
     resp: httpx.Response | None = None
     jina_error: str | None = None
     for attempt in range(1, 3):

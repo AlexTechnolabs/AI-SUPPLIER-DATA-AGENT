@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 from pydantic_ai import Agent, RunContext, UsageLimitExceeded, UsageLimits
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -18,7 +19,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.usage import RunUsage
 
 from supplier_pipeline.agent.filters import filter_decision_makers
-from supplier_pipeline.agent.prompts import build_decision_maker_instructions, build_supplier_prompt
+from supplier_pipeline.agent.prompts import DECISION_MAKER_INSTRUCTIONS, build_supplier_prompt
 from supplier_pipeline.agent.tools import ScrapeDeps, google_search_serper, scrape_website_jina
 from supplier_pipeline.core.config import Settings
 from supplier_pipeline.core.models import (
@@ -33,15 +34,8 @@ from supplier_pipeline.llm.model import resolve_llm_model
 decision_maker_agent = Agent(
     deps_type=ScrapeDeps,
     output_type=SupplierResearchResult,
+    instructions=DECISION_MAKER_INSTRUCTIONS,
 )
-
-
-@decision_maker_agent.instructions
-def _decision_maker_instructions(ctx: RunContext[ScrapeDeps]) -> str:
-    return build_decision_maker_instructions(
-        ctx.deps.settings.scraper_max_searches,
-        ctx.deps.settings.scraper_max_scrapes,
-    )
 
 # Zero-tool fallback used only if the tool-calling loop hits UsageLimits after gathering evidence.
 _evidence_extractor_agent = Agent(
@@ -55,13 +49,19 @@ _evidence_extractor_agent = Agent(
 
 @decision_maker_agent.tool
 async def google_search(ctx: RunContext[ScrapeDeps], query: str) -> str:
-    """Search Google via Serper (deduplicated per supplier run) and return top 5 snippets."""
+    """Searches Google to find company websites and LinkedIn profile URLs/titles.
+
+    Input should be a search query string.
+    """
     return await google_search_serper(ctx.deps, query)
 
 
 @decision_maker_agent.tool
 async def scrape_website(ctx: RunContext[ScrapeDeps], url: str) -> str:
-    """Fetch clean Markdown via Jina Reader for company websites (blocks LinkedIn & SSRF)."""
+    """Fetches clean Markdown text from any public webpage URL.
+
+    Pass the full URL starting with https://.
+    """
     return await scrape_website_jina(ctx.deps, url)
 
 
@@ -144,10 +144,7 @@ async def scrape_supplier_decision_makers(
     client = httpx.AsyncClient(timeout=25.0) if own_client else http_client
     deps = ScrapeDeps(settings=settings, http_client=client)
     run_usage = RunUsage()
-    instructions = build_decision_maker_instructions(
-        settings.scraper_max_searches,
-        settings.scraper_max_scrapes,
-    )
+    instructions = DECISION_MAKER_INSTRUCTIONS
     user_prompt = build_supplier_prompt(supplier)
 
     primary_messages: list[ModelMessage] = []
@@ -178,7 +175,7 @@ async def scrape_supplier_decision_makers(
                     primary_messages = list(agent_run.all_messages())
             assert agent_run.result is not None
             raw_contacts = agent_run.result.output.contacts
-        except UsageLimitExceeded as exc:
+        except (UsageLimitExceeded, ModelAPIError, UnexpectedModelBehavior) as exc:
             if not deps.evidence:
                 error_text = str(exc)
             else:

@@ -1,13 +1,15 @@
-"""Dual-mode Gmail sender supporting SMTP App Password and Google OAuth2."""
+"""Multi-mode Gmail sender supporting SMTP App Password, Google OAuth2, and Unipile."""
 
 import asyncio
 import base64
+import json
 import os
 import re
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 
+import httpx
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -57,8 +59,63 @@ _BREAK_TAG_RE = re.compile(r"<(?:br|/p)\s*/?>", re.IGNORECASE)
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
 
 
+def _unipile_email_request_parts(
+    to_email: str,
+    subject: str,
+    body: str,
+    settings: Settings,
+) -> tuple[str, dict[str, str], dict[str, tuple[None, str]]]:
+    if (
+        not settings.unipile_dsn
+        or not settings.unipile_api_key
+        or not settings.unipile_email_account_id
+    ):
+        raise ValueError(
+            "UNIPILE_DSN, UNIPILE_API_KEY, and UNIPILE_EMAIL_ACCOUNT_ID are required "
+            "when GMAIL_MODE=unipile"
+        )
+    url = f"{settings.unipile_dsn.rstrip('/')}/api/v1/emails"
+    headers = {
+        "X-API-KEY": settings.unipile_api_key,
+        "Accept": "application/json",
+    }
+    # Pass form fields as (None, value) tuples so httpx encodes multipart/form-data.
+    files: dict[str, tuple[None, str]] = {
+        "account_id": (None, settings.unipile_email_account_id),
+        "subject": (None, subject),
+        "body": (None, body),
+        "to": (None, json.dumps([{"identifier": to_email}])),
+    }
+    return url, headers, files
+
+
+async def _send_via_unipile_async(
+    to_email: str,
+    subject: str,
+    body: str,
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> None:
+    url, headers, files = _unipile_email_request_parts(to_email, subject, body, settings)
+    own_client = http_client is None
+    client = httpx.AsyncClient(timeout=20.0) if own_client else http_client
+    try:
+        resp = await client.post(url, headers=headers, files=files)
+        resp.raise_for_status()
+    finally:
+        if own_client:
+            await client.aclose()
+
+
 def send_email(to_email: str, subject: str, body: str, settings: Settings) -> None:
-    """Send a plain-text or HTML email via SMTP or Gmail OAuth2."""
+    """Send a plain-text or HTML email via SMTP, Gmail OAuth2, or Unipile."""
+    if settings.gmail_mode == "unipile":
+        url, headers, files = _unipile_email_request_parts(to_email, subject, body, settings)
+        resp = httpx.post(url, headers=headers, files=files, timeout=20.0)
+        resp.raise_for_status()
+        return
+
     msg = EmailMessage()
     if settings.gmail_user:
         msg["From"] = settings.gmail_user
@@ -80,7 +137,23 @@ def send_email(to_email: str, subject: str, body: str, settings: Settings) -> No
     raise ValueError(f"Unsupported gmail_mode: {settings.gmail_mode}")
 
 
-async def send_email_async(to_email: str, subject: str, body: str, settings: Settings) -> None:
-    """Run blocking SMTP/Gmail API send on a worker thread so FastAPI remains non-blocking."""
+async def send_email_async(
+    to_email: str,
+    subject: str,
+    body: str,
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> None:
+    """Send email asynchronously (native async for Unipile; worker thread for SMTP/OAuth2)."""
+    if settings.gmail_mode == "unipile":
+        await _send_via_unipile_async(
+            to_email,
+            subject,
+            body,
+            settings,
+            http_client=http_client,
+        )
+        return
     await asyncio.to_thread(send_email, to_email, subject, body, settings)
 
