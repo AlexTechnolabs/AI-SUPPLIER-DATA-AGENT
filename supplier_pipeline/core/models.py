@@ -1,0 +1,220 @@
+"""Pydantic schemas shared across the API, TenderBase client, scraper, and outreach loop."""
+
+from typing import Literal
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+
+OutreachStatus = Literal["Pending", "Sent", "Failed", "Skipped"]
+JobStatus = Literal["queued", "running", "completed", "stopped_rate_limit", "failed"]
+ResolvedMode = Literal["tenderbase", "input"]
+
+
+class SupplierInput(BaseModel):
+    """Supplier metadata from TenderBase Supplier List API or direct JSON request."""
+
+    sup_id: str = ""
+    name: str = Field(min_length=1)
+    address: str = ""
+
+
+class DecisionMakerContact(BaseModel):
+    """Senior decision-maker extracted by Workflow 1 (personal email only when available)."""
+
+    contact_person_name: str = Field(min_length=1)
+    designation: str = Field(min_length=1)
+    email: str | None = None
+    linkedin: str | None = None
+    phone_no: str | None = None
+
+
+class SupplierResearchResult(BaseModel):
+    """Structured output returned by the PydanticAI decision-maker agent."""
+
+    contacts: list[DecisionMakerContact] = Field(default_factory=list, max_length=5)
+
+
+class ContactRecord(BaseModel):
+    """Row contract matching TenderBase `supplier_contacts` (1-to-many per `sup_id`)."""
+
+    sup_id: str
+    contact_person_name: str
+    designation: str | None = None
+    email: str | None = None
+    linkedin: str | None = None
+    phone_no: str | None = None
+    email_sent_status: OutreachStatus = "Pending"
+    linkedin_connect_status: OutreachStatus = "Pending"
+    created_date: str | None = None
+    updated_date: str | None = None
+
+
+class OutreachTemplate(BaseModel):
+    """Dynamic email and LinkedIn copy returned by TenderBase Template API."""
+
+    email_subject: str
+    email_body: str
+    linkedin_message: str
+
+
+def _validate_input_mode_targets(
+    mode: str,
+    suppliers: list[SupplierInput] | None,
+) -> None:
+    if mode == "input" and not suppliers:
+        raise ValueError("suppliers must be non-empty when mode='input'")
+
+
+class PipelineRequest(BaseModel):
+    """Request body for `POST /run-supplier-pipeline` (TenderBase batch or direct JSON list)."""
+
+    mode: Literal["auto", "tenderbase", "input"] = "auto"
+    suppliers: list[SupplierInput] | None = None
+    max_pages: int = Field(default=5, ge=1, le=50)
+    run_scrape: bool = True
+    run_outreach: bool = True
+    outreach_limit: int = Field(default=25, ge=1, le=50)
+    dry_run: bool | None = None
+    source_job_id: str | None = None
+    sup_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_input_mode(self) -> "PipelineRequest":
+        # Explicit "input" mode has no TenderBase fallback, so require at least one target.
+        _validate_input_mode_targets(self.mode, self.suppliers)
+        return self
+
+    def resolve_mode(self) -> ResolvedMode:
+        """Resolve effective pipeline mode from explicit mode and provided inputs."""
+        if self.mode == "tenderbase":
+            return "tenderbase"
+        if self.mode == "input" or self.suppliers or self.source_job_id or self.sup_id:
+            return "input"
+        return "tenderbase"
+
+
+class ScraperRequest(BaseModel):
+    """Request body for `POST /run-scraper` (Workflow 1 discovery & save only)."""
+
+    mode: Literal["auto", "tenderbase", "input"] = "auto"
+    suppliers: list[SupplierInput] | None = None
+    max_pages: int = Field(default=5, ge=1, le=50)
+    limit: int = Field(default=25, ge=1, le=50)
+    dry_run: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_input_mode(self) -> "ScraperRequest":
+        _validate_input_mode_targets(self.mode, self.suppliers)
+        return self
+
+    def to_pipeline_request(self) -> PipelineRequest:
+        """Convert to a scrape-only PipelineRequest."""
+        return PipelineRequest(
+            mode=self.mode,
+            suppliers=self.suppliers,
+            max_pages=self.max_pages,
+            run_scrape=True,
+            run_outreach=False,
+            outreach_limit=self.limit,
+            dry_run=self.dry_run,
+        )
+
+
+class OutreachRequest(BaseModel):
+    """Request body for `POST /run-outreach` (Workflow 2 email + LinkedIn only)."""
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={
+            "examples": [
+                {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9"},
+                {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "sup_id": "1"},
+            ]
+        },
+    )
+
+    job_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("job_id", "source_job_id"),
+    )
+    sup_id: str | None = None
+    outreach_limit: int = Field(default=25, ge=1, le=50)
+    dry_run: bool | None = None
+
+    @model_validator(mode="after")
+    def _normalize_ids(self) -> "OutreachRequest":
+        if self.job_id is not None:
+            self.job_id = self.job_id.strip() or None
+        if self.sup_id is not None:
+            self.sup_id = self.sup_id.strip() or None
+        return self
+
+    def to_pipeline_request(self) -> PipelineRequest:
+        """Convert to an outreach-only PipelineRequest."""
+        return PipelineRequest(
+            mode="auto",
+            run_scrape=False,
+            run_outreach=True,
+            outreach_limit=self.outreach_limit,
+            dry_run=self.dry_run,
+            source_job_id=self.job_id,
+            sup_id=self.sup_id,
+        )
+
+
+class JobAcceptedResponse(BaseModel):
+    """Immediate 202 response returned after enqueuing a pipeline run."""
+
+    job_id: str
+    status: Literal["queued"] = "queued"
+    resolved_mode: ResolvedMode
+    queued_at: str
+
+
+class AgentUsageStats(BaseModel):
+    """Token and tool-call counters captured from PydanticAI `result.usage`."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    requests: int = 0
+    tool_calls: int = 0
+
+
+class SupplierRunTrace(BaseModel):
+    """Per-supplier execution trace stored inside `logs/runs/{job_id}.json`."""
+
+    sup_id: str
+    supplier_name: str
+    queries_run: list[str] = Field(default_factory=list)
+    urls_scraped: list[str] = Field(default_factory=list)
+    contacts_kept: int = 0
+    contacts_filtered_hr: int = 0
+    contacts_filtered_generic_email: int = 0
+    contacts: list[ContactRecord] = Field(default_factory=list)
+    usage: AgentUsageStats = Field(default_factory=AgentUsageStats)
+    outreach_results: list[dict[str, str]] = Field(default_factory=list)
+    error: str | None = None
+
+
+class JobStatusResponse(BaseModel):
+    """Full per-run status and telemetry document served by `GET /status/{job_id}`."""
+
+    job_id: str
+    status: JobStatus
+    resolved_mode: ResolvedMode
+    dry_run: bool = False
+    llm_model: str = ""
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    pages_fetched: int = 0
+    suppliers_scraped: int = 0
+    contacts_saved: int = 0
+    emails_sent: int = 0
+    linkedin_sent: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    total_usage: AgentUsageStats = Field(default_factory=AgentUsageStats)
+    supplier_traces: list[SupplierRunTrace] = Field(default_factory=list)
+    last_error: str | None = None
+

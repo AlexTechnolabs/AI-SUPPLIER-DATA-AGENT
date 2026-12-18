@@ -1,0 +1,148 @@
+"""Atomic per-run JSON status and agent telemetry persistence (zero local DB)."""
+
+import json
+import os
+import re
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from supplier_pipeline.core.models import (
+    AgentUsageStats,
+    JobStatusResponse,
+    ResolvedMode,
+    SupplierRunTrace,
+)
+
+# Restrict job_id to 32 lowercase hex chars so GET /status/{job_id} cannot traverse paths.
+_JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat()
+
+
+def new_job_id() -> str:
+    """Generate a 32-char lowercase hex UUID for a pipeline run."""
+    return uuid.uuid4().hex
+
+
+def _job_path(logs_dir: Path, job_id: str) -> Path:
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise ValueError("Invalid job_id: expected 32 lowercase hex characters")
+    return logs_dir / f"{job_id}.json"
+
+
+def _agent_trace_path(logs_dir: Path, job_id: str) -> Path:
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise ValueError("Invalid job_id: expected 32 lowercase hex characters")
+    return logs_dir.parent / "agent_traces" / f"{job_id}.json"
+
+
+def _write_run(logs_dir: Path, run: JobStatusResponse) -> None:
+    # Write to a sibling temp file then atomically replace so readers never observe partial JSON.
+    target = _job_path(logs_dir, run.job_id)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(".json.tmp")
+    tmp_path.write_text(run.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
+def create_run(
+    logs_dir: Path,
+    *,
+    resolved_mode: ResolvedMode,
+    dry_run: bool,
+    llm_model: str,
+    job_id: str | None = None,
+) -> JobStatusResponse:
+    """Initialize and atomically persist a new queued run log."""
+    resolved_id = new_job_id() if job_id is None else job_id
+    run = JobStatusResponse(
+        job_id=resolved_id,
+        status="queued",
+        resolved_mode=resolved_mode,
+        dry_run=dry_run,
+        llm_model=llm_model,
+        created_at=utc_now_iso(),
+    )
+    _write_run(logs_dir, run)
+    return run
+
+
+def get_run(logs_dir: Path, job_id: str) -> JobStatusResponse | None:
+    """Load and validate an existing run JSON file, or return None if missing."""
+    path = _job_path(logs_dir, job_id)
+    if not path.exists():
+        return None
+    return JobStatusResponse.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def update_run(logs_dir: Path, job_id: str, **updates: Any) -> JobStatusResponse:
+    """Merge validated field updates into an existing run JSON file atomically."""
+    run = get_run(logs_dir, job_id)
+    if run is None:
+        raise FileNotFoundError(f"Run log not found for job_id={job_id}")
+    merged = run.model_dump()
+    merged.update(updates)
+    updated = JobStatusResponse.model_validate(merged)
+    _write_run(logs_dir, updated)
+    return updated
+
+
+def append_supplier_trace(
+    logs_dir: Path,
+    job_id: str,
+    trace: SupplierRunTrace,
+) -> JobStatusResponse:
+    """Append a per-supplier trace and accumulate its token/tool usage into total_usage."""
+    run = get_run(logs_dir, job_id)
+    if run is None:
+        raise FileNotFoundError(f"Run log not found for job_id={job_id}")
+
+    total = run.total_usage
+    next_usage = AgentUsageStats(
+        input_tokens=total.input_tokens + trace.usage.input_tokens,
+        output_tokens=total.output_tokens + trace.usage.output_tokens,
+        total_tokens=total.total_tokens + trace.usage.total_tokens,
+        requests=total.requests + trace.usage.requests,
+        tool_calls=total.tool_calls + trace.usage.tool_calls,
+    )
+    updated = run.model_copy(
+        update={
+            "supplier_traces": [*run.supplier_traces, trace],
+            "total_usage": next_usage,
+        }
+    )
+    _write_run(logs_dir, updated)
+    return updated
+
+
+def append_agent_trace(
+    logs_dir: Path,
+    job_id: str,
+    *,
+    llm_model: str,
+    entry: dict[str, Any],
+) -> Path:
+    """Append one supplier's full agent reasoning/tool/output trace atomically."""
+    target = _agent_trace_path(logs_dir, job_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        doc: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+    else:
+        doc = {
+            "job_id": job_id,
+            "llm_model": llm_model,
+            "created_at": utc_now_iso(),
+            "suppliers": [],
+        }
+    doc["suppliers"].append(entry)
+    doc["updated_at"] = utc_now_iso()
+    tmp_path = target.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(doc, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target
+

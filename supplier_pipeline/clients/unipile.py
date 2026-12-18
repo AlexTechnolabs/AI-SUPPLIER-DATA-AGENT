@@ -1,0 +1,91 @@
+"""Two-step Unipile LinkedIn invite client with 422 rate-limit signaling."""
+
+import re
+from typing import Literal
+from urllib.parse import unquote, urlsplit
+
+import httpx
+
+from supplier_pipeline.core.config import Settings
+
+_IN_SLUG_RE = re.compile(r"^/in/([^/]+)", re.IGNORECASE)
+
+
+class LinkedInRateLimitError(RuntimeError):
+    """Raised when Unipile returns HTTP 422 (cannot_resend_yet / invite rate limit)."""
+
+
+def extract_linkedin_slug(linkedin_url: str | None) -> str | None:
+    """Return personal LinkedIn /in/<slug> or None for company/invalid URLs."""
+    if not linkedin_url or not linkedin_url.strip():
+        return None
+    parts = urlsplit(linkedin_url.strip())
+    host = (parts.hostname or "").lower()
+    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
+        return None
+    if "/company/" in parts.path.lower():
+        return None
+    match = _IN_SLUG_RE.match(parts.path)
+    if not match:
+        return None
+    slug = unquote(match.group(1)).strip()
+    return slug or None
+
+
+async def send_invite(
+    linkedin_url: str | None,
+    note: str,
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> Literal["sent", "skipped_company", "skipped_missing"]:
+    """Lookup Unipile provider_id for /in/<slug> and send a <=300-char connection invite."""
+    if not linkedin_url or not linkedin_url.strip():
+        return "skipped_missing"
+
+    slug = extract_linkedin_slug(linkedin_url)
+    if slug is None:
+        return "skipped_company"
+
+    if not settings.unipile_dsn or not settings.unipile_api_key or not settings.unipile_account_id:
+        raise ValueError("UNIPILE_DSN, UNIPILE_API_KEY, and UNIPILE_ACCOUNT_ID are required")
+
+    dsn = settings.unipile_dsn.rstrip("/")
+    headers = {
+        "X-API-KEY": settings.unipile_api_key,
+        "Accept": "application/json",
+    }
+
+    own_client = http_client is None
+    client = httpx.AsyncClient(timeout=20.0) if own_client else http_client
+    try:
+        lookup = await client.get(
+            f"{dsn}/api/v1/users/{slug}",
+            params={"account_id": settings.unipile_account_id},
+            headers=headers,
+        )
+        if lookup.status_code == 422:
+            raise LinkedInRateLimitError(f"Unipile lookup rate-limited (422): {lookup.text}")
+        lookup.raise_for_status()
+
+        provider_id = lookup.json().get("provider_id")
+        if not provider_id:
+            raise ValueError(f"Unipile lookup response missing provider_id for slug={slug}")
+
+        invite = await client.post(
+            f"{dsn}/api/v1/users/invite",
+            json={
+                "account_id": settings.unipile_account_id,
+                "provider_id": provider_id,
+                "message": note[:300],
+            },
+            headers=headers,
+        )
+        if invite.status_code == 422:
+            raise LinkedInRateLimitError(f"Unipile invite rate-limited (422): {invite.text}")
+        invite.raise_for_status()
+        return "sent"
+    finally:
+        if own_client:
+            await client.aclose()
+
