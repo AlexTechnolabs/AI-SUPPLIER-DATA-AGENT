@@ -51,18 +51,23 @@ async def _collect_suppliers(
         ]
         return normalized, 0
 
+    target_limit = req.supplier_limit if req.supplier_limit is not None else req.outreach_limit
     collected: list[SupplierInput] = []
     pages_fetched = 0
     for page in range(1, req.max_pages + 1):
+        remaining = target_limit - len(collected)
+        if remaining <= 0:
+            break
+        page_size = min(settings.tenderbase_page_size, remaining)
         batch, has_more = await tenderbase.fetch_pending_suppliers(
             page,
-            settings.tenderbase_page_size,
+            page_size,
         )
         pages_fetched += 1
         collected.extend(batch)
-        if not has_more or len(collected) >= req.outreach_limit:
+        if not has_more or len(collected) >= target_limit:
             break
-    return collected, pages_fetched
+    return collected[:target_limit], pages_fetched
 
 
 async def _collect_outreach_items(

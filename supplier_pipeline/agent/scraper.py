@@ -20,7 +20,12 @@ from pydantic_ai.usage import RunUsage
 
 from supplier_pipeline.agent.filters import filter_decision_makers
 from supplier_pipeline.agent.prompts import DECISION_MAKER_INSTRUCTIONS, build_supplier_prompt
-from supplier_pipeline.agent.tools import ScrapeDeps, google_search_serper, scrape_website_jina
+from supplier_pipeline.agent.tools import (
+    ScrapeDeps,
+    google_places_serper,
+    google_search_serper,
+    scrape_website_jina,
+)
 from supplier_pipeline.core.config import Settings
 from supplier_pipeline.core.models import (
     AgentUsageStats,
@@ -145,6 +150,7 @@ async def scrape_supplier_decision_makers(
     deps = ScrapeDeps(settings=settings, http_client=client)
     run_usage = RunUsage()
     instructions = DECISION_MAKER_INSTRUCTIONS
+    places_summary = ""
     user_prompt = build_supplier_prompt(supplier)
 
     primary_messages: list[ModelMessage] = []
@@ -157,6 +163,16 @@ async def scrape_supplier_decision_makers(
     error_text: str | None = None
 
     try:
+        has_site_and_phone = bool(supplier.supplier_website and supplier.supplier_telephone)
+        if (
+            settings.serper_api_key
+            and settings.scraper_max_searches >= 2
+            and not has_site_and_phone
+        ):
+            places_query = f"{supplier.name} {supplier.address}".strip()
+            places_summary = await google_places_serper(deps, places_query)
+            if places_summary:
+                user_prompt = build_supplier_prompt(supplier, places_summary=places_summary)
         try:
             async with decision_maker_agent.iter(
                 user_prompt,
@@ -209,6 +225,8 @@ async def scrape_supplier_decision_makers(
                         "supplier_address": supplier.address,
                         "instructions": instructions,
                         "user_prompt": user_prompt,
+                        "places_precheck": places_summary,
+                        "serper_credits_used": deps.serper_credits_used,
                         "steps": _extract_agent_steps(primary_messages),
                         "fallback_used": fallback_used,
                         "fallback_steps": _extract_agent_steps(fallback_messages),
@@ -236,6 +254,8 @@ async def scrape_supplier_decision_makers(
                 "supplier_address": supplier.address,
                 "instructions": instructions,
                 "user_prompt": user_prompt,
+                "places_precheck": places_summary,
+                "serper_credits_used": deps.serper_credits_used,
                 "steps": _extract_agent_steps(primary_messages),
                 "fallback_used": fallback_used,
                 "fallback_steps": _extract_agent_steps(fallback_messages),
@@ -253,6 +273,7 @@ async def scrape_supplier_decision_makers(
         supplier_name=supplier.name,
         queries_run=deps.queries_run,
         urls_scraped=deps.urls_scraped,
+        serper_credits_used=deps.serper_credits_used,
         contacts_kept=len(kept),
         contacts_filtered_hr=filtered_hr,
         contacts_filtered_generic_email=filtered_generic_email,

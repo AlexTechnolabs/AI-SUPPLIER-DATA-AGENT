@@ -48,6 +48,13 @@ _GENERIC_EMAIL_LOCALS = frozenset(
         "purchasing",
         "vendor",
         "suppliers",
+        "bid",
+        "bids",
+        "tender",
+        "tenders",
+        "bid.manager",
+        "delivery.operations",
+        "operations",
     }
 )
 
@@ -91,14 +98,17 @@ def normalize_linkedin_url(url: str | None) -> str | None:
     decoded_path = unquote(clean_path)
     if any(bad in decoded_path for bad in ("..", "\\", "\x00", "?", "#")):
         return None
-    if clean_path.lower().startswith("/in/"):
-        slug = unquote(clean_path[4:])
-        if not _SAFE_LINKEDIN_SLUG_RE.fullmatch(slug):
-            return None
+    if not clean_path.lower().startswith("/in/"):
+        return None
+    slug = unquote(clean_path[4:])
+    if not _SAFE_LINKEDIN_SLUG_RE.fullmatch(slug):
+        return None
     return urlunsplit((parts.scheme, host, clean_path, "", ""))
 
 
-_EMPTY_VALUE_TOKENS = frozenset({"not found", "n/a", "none", "unknown"})
+_EMPTY_VALUE_TOKENS = frozenset(
+    {"not found", "n/a", "none", "unknown", "contact", "support", "sales", "admin", "team", "info"}
+)
 
 
 def filter_decision_makers(

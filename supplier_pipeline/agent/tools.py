@@ -6,7 +6,7 @@ import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpcore
 import httpx
@@ -23,6 +23,23 @@ _ALLOWED_RAW_CONTENT_TYPES = frozenset(
     {"text/html", "text/plain", "application/xhtml+xml"}
 )
 _SERPER_URL = "https://google.serper.dev/search"
+_SERPER_PLACES_URL = "https://google.serper.dev/places"
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HREF_RE = re.compile(
+    r'<a\b[^>]*href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_RELEVANT_LINK_RE = re.compile(
+    r"\b(contact|about|team|leadership|management|directors?|founders?|people|company|who-we-are)\b",
+    re.IGNORECASE,
+)
+_CAPTCHA_MARKERS = (
+    "performing security verification",
+    "just a moment...",
+    "requiring captcha",
+    "verify you are not a bot",
+    "enable javascript and cookies",
+)
 _LINKEDIN_IN_RE = re.compile(
     r"https?://(?:[\w-]+\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+",
     re.IGNORECASE,
@@ -46,6 +63,8 @@ class ScrapeDeps:
     seen_urls: set[str] = field(default_factory=set)
     queries_run: list[str] = field(default_factory=list)
     urls_scraped: list[str] = field(default_factory=list)
+    serper_credits_used: int = 0
+    places_result: str = ""
     evidence: list[str] = field(default_factory=list)
 
 
@@ -156,16 +175,53 @@ def _ensure_ssrf_safe_client(http_client: httpx.AsyncClient) -> None:
         pool._network_backend = _SSRFSafeNetworkBackend(backend)
 
 
-async def _fetch_raw_html_contact_text(http_client: httpx.AsyncClient, url: str) -> str:
-    """Stream visible raw HTML text (headers/footers) fail-open with type and 512 KB byte caps."""
+def _is_captcha_wall(text: str) -> bool:
+    """Detect Cloudflare / bot-verification walls so we never feed junk into LLM context."""
+    lower = text.lower()
+    return any(marker in lower for marker in _CAPTCHA_MARKERS)
+
+
+def _extract_relevant_links(raw_html: str, base_url: str) -> list[str]:
+    """Extract up to 5 real same-host contact/about/team links so the agent avoids 404 guesses."""
+    base_parts = urlsplit(base_url)
+    base_host = (base_parts.hostname or "").lower()
+    base_norm = base_url.rstrip("/").lower()
+    if not base_host:
+        return []
+
+    links: list[str] = []
+    seen: set[str] = {base_norm}
+    for href, inner_html in _HREF_RE.findall(raw_html):
+        resolved = urljoin(base_url, href.strip())
+        parts = urlsplit(resolved)
+        if parts.scheme not in {"http", "https"}:
+            continue
+        if (parts.hostname or "").lower() != base_host:
+            continue
+        clean = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        norm = clean.rstrip("/").lower()
+        if norm in seen:
+            continue
+        anchor_text = " ".join(_HTML_TAG_RE.sub(" ", inner_html).split())
+        if _RELEVANT_LINK_RE.search(parts.path) or _RELEVANT_LINK_RE.search(anchor_text):
+            seen.add(norm)
+            links.append(clean)
+    links.sort(key=lambda u: (urlsplit(u).path.strip("/").count("/"), len(u)))
+    return links[:5]
+
+
+async def _fetch_raw_html_and_links(
+    http_client: httpx.AsyncClient, url: str
+) -> tuple[str, list[str]]:
+    """Stream visible raw HTML text and relevant same-host links fail-open (512 KB cap)."""
     _ensure_ssrf_safe_client(http_client)
     try:
         async with http_client.stream("GET", url, follow_redirects=False, timeout=10.0) as resp:
             if resp.status_code != 200:
-                return ""
+                return "", []
             content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type and content_type not in _ALLOWED_RAW_CONTENT_TYPES:
-                return ""
+                return "", []
             chunks: list[bytes] = []
             bytes_read = 0
             async for chunk in resp.aiter_bytes():
@@ -184,9 +240,16 @@ async def _fetch_raw_html_contact_text(http_client: httpx.AsyncClient, url: str)
             except LookupError:
                 raw_text = raw_bytes.decode("utf-8", errors="replace")
     except httpx.HTTPError:
-        return ""
+        return "", []
     cleaned = _STRIP_HTML_BLOCKS_RE.sub(" ", raw_text)
-    return " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
+    visible_text = " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
+    return visible_text, _extract_relevant_links(raw_text, url)
+
+
+async def _fetch_raw_html_contact_text(http_client: httpx.AsyncClient, url: str) -> str:
+    """Stream visible raw HTML text (headers/footers) fail-open with type and 512 KB byte caps."""
+    text, _ = await _fetch_raw_html_and_links(http_client, url)
+    return text
 
 
 def extract_contact_items(
@@ -221,8 +284,10 @@ def extract_contact_items(
     return personal_emails, linkedin_urls, phones
 
 
-def extract_contact_hints(text: str, extra_text: str = "") -> str:
-    """Prepend regex-extracted personal emails, LinkedIn /in/ links, and phones before slicing."""
+def extract_contact_hints(
+    text: str, extra_text: str = "", page_links: list[str] | None = None
+) -> str:
+    """Prepend regex-extracted emails, LinkedIn /in/ links, phones, and real subpage links."""
     personal_emails, linkedin_urls, phones = extract_contact_items(text, extra_text=extra_text)
 
     hints: list[str] = []
@@ -232,6 +297,8 @@ def extract_contact_hints(text: str, extra_text: str = "") -> str:
         hints.append(f"LinkedIn: {', '.join(linkedin_urls[:5])}")
     if phones:
         hints.append(f"Phones: {', '.join(phones[:5])}")
+    if page_links:
+        hints.append(f"Pages: {', '.join(page_links[:5])}")
     if not hints:
         return text
     hint_block = "[EXTRACTED_HINTS]\n" + "\n".join(hints) + "\n[/EXTRACTED_HINTS]"
@@ -325,6 +392,59 @@ def _format_serper_response(payload: dict[str, Any], num_results: int) -> str:
     return "\n\n".join(sections) if sections else "NO_RESULTS"
 
 
+async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
+    """Pre-check Google Business Profile via Serper /places (1 credit, 0 LLM tokens, fail-open)."""
+    normalized = " ".join(query.strip().split())
+    if not normalized or deps.serper_credits_used >= deps.settings.scraper_max_searches:
+        return ""
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if deps.settings.serper_api_key:
+        headers["X-API-KEY"] = deps.settings.serper_api_key
+
+    try:
+        resp = await deps.http_client.post(
+            _SERPER_PLACES_URL,
+            json={"q": normalized},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return ""
+
+    deps.serper_credits_used += int(payload.get("credits") or 1)
+    places = payload.get("places")
+    if not isinstance(places, list) or not places:
+        return ""
+
+    lines: list[str] = []
+    for place in places[:3]:
+        if not isinstance(place, dict):
+            continue
+        parts: list[str] = []
+        for key, label in (
+            ("title", "Title"),
+            ("address", "Address"),
+            ("website", "Website"),
+            ("phoneNumber", "Phone"),
+            ("phone", "Phone"),
+            ("category", "Category"),
+        ):
+            val = place.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(f"{label}: {val.strip()}")
+        if parts:
+            lines.append("- " + " | ".join(parts))
+
+    if not lines:
+        return ""
+    formatted = "\n".join(lines)
+    deps.places_result = formatted
+    deps.evidence.append(f"[Google Places: {normalized}]\n{formatted}")
+    return formatted
+
+
 async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
     """Search Google via Serper and return Knowledge Graph, places, and organic snippets."""
     normalized = " ".join(query.strip().split())
@@ -333,15 +453,20 @@ async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
     key = normalized.lower()
     if key in deps.seen_queries:
         return "ALREADY_SEARCHED: do not repeat this query; use existing results or finish."
-    if len(deps.queries_run) >= deps.settings.scraper_max_searches:
+    if (
+        deps.serper_credits_used >= deps.settings.scraper_max_searches
+        or len(deps.queries_run) >= deps.settings.scraper_max_searches
+    ):
         return (
             "SEARCH_BUDGET_REACHED: Do NOT call google_search again. "
             "Return SupplierResearchResult now with the contacts found so far "
             "(or an empty list)."
         )
 
+    # Pre-reserve 1 credit synchronously before await so parallel calls can't overshoot budget.
     deps.seen_queries.add(key)
     deps.queries_run.append(normalized)
+    deps.serper_credits_used += 1
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if deps.settings.serper_api_key:
@@ -355,13 +480,26 @@ async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
         )
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
+        deps.serper_credits_used = max(0, deps.serper_credits_used - 1)
+        if normalized in deps.queries_run:
+            deps.queries_run.remove(normalized)
+        hint = (
+            " Avoid quoting bare domains (use unquoted domain or company name)."
+            if exc.response.status_code == 400
+            else ""
+        )
         return (
-            f"SEARCH_FAILED (HTTP {exc.response.status_code}): "
+            f"SEARCH_FAILED (HTTP {exc.response.status_code}):{hint} "
             "Try a different query or finish with existing evidence."
         )
     except httpx.TransportError as exc:
+        deps.serper_credits_used = max(0, deps.serper_credits_used - 1)
+        if normalized in deps.queries_run:
+            deps.queries_run.remove(normalized)
         return f"SEARCH_FAILED (network error): {exc}. Finish with existing evidence."
-    formatted = _format_serper_response(resp.json(), deps.settings.serper_num_results)
+    payload = resp.json()
+    deps.serper_credits_used += int(payload.get("credits") or 1) - 1
+    formatted = _format_serper_response(payload, deps.settings.serper_num_results)
     if formatted == "NO_RESULTS":
         return "NO_RESULTS"
 
@@ -395,9 +533,9 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
     if deps.settings.jina_api_key:
         headers["Authorization"] = f"Bearer {deps.settings.jina_api_key}"
 
-    raw_html_text = await _fetch_raw_html_contact_text(deps.http_client, clean_url)
+    raw_html_text, page_links = await _fetch_raw_html_and_links(deps.http_client, clean_url)
     if not raw_html_text and clean_url.startswith("https://"):
-        raw_html_text = await _fetch_raw_html_contact_text(
+        raw_html_text, page_links = await _fetch_raw_html_and_links(
             deps.http_client,
             f"http://{clean_url[len('https://'):]}",
         )
@@ -433,20 +571,31 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
             pass
 
     if jina_error is not None:
-        if raw_html_text:
-            enriched_raw = extract_contact_hints(raw_html_text)
+        if raw_html_text and not _is_captcha_wall(raw_html_text):
+            enriched_raw = extract_contact_hints(raw_html_text, page_links=page_links)
             content = (
                 f"Jina returned {jina_error}; fallback text from raw HTML:\n{enriched_raw}"
             )[: deps.settings.scrape_max_chars]
             deps.evidence.append(f"[Scraped: {clean_url}]\n{content}")
             return content
+        if raw_html_text and _is_captcha_wall(raw_html_text):
+            return (
+                "CAPTCHA_BLOCKED: Site requires bot verification. "
+                "Do not retry this host; use search snippets or another page."
+            )
         return (
             f"SCRAPE_FAILED ({jina_error}): Could not read {clean_url}. "
             "Try another page or return contacts from your search snippets."
         )
 
     assert resp is not None
-    enriched = extract_contact_hints(resp.text, extra_text=raw_html_text)
+    if _is_captcha_wall(resp.text) and (not raw_html_text or _is_captcha_wall(raw_html_text)):
+        return (
+            "CAPTCHA_BLOCKED: Site requires bot verification. "
+            "Do not retry this host; use search snippets or another page."
+        )
+    cleaned_md = re.sub(r"\n{3,}", "\n\n", _MD_IMAGE_RE.sub("", resp.text)).strip()
+    enriched = extract_contact_hints(cleaned_md, extra_text=raw_html_text, page_links=page_links)
     content = enriched[: deps.settings.scrape_max_chars]
     deps.evidence.append(f"[Scraped: {clean_url}]\n{content}")
     return content

@@ -27,6 +27,20 @@ class SupplierInput(BaseModel):
         default="",
         description="Supplier address/city/postcode/country to disambiguate search results.",
     )
+    supplier_email: str = Field(
+        default="",
+        description=(
+            "Optional known supplier email clue from TenderBase (may be generic or personal)."
+        ),
+    )
+    supplier_telephone: str = Field(
+        default="",
+        description="Optional known supplier telephone clue from TenderBase.",
+    )
+    supplier_website: str = Field(
+        default="",
+        description="Optional known supplier website URL clue from TenderBase.",
+    )
 
 
 class DecisionMakerContact(BaseModel):
@@ -43,8 +57,8 @@ class DecisionMakerContact(BaseModel):
     email: str | None = Field(
         default=None,
         description=(
-            "Decision-maker's work/contact email from the official website or snippets, "
-            "or 'Not Found'."
+            "Decision-maker's direct personal/work email (e.g. firstname@domain; never generic "
+            "inboxes like info@, contact@, sales@, support@), or 'Not Found'."
         ),
     )
     linkedin: str | None = Field(
@@ -104,6 +118,7 @@ class PipelineRequest(BaseModel):
     mode: Literal["auto", "tenderbase", "input"] = "auto"
     suppliers: list[SupplierInput] | None = None
     max_pages: int = Field(default=5, ge=1, le=50)
+    supplier_limit: int | None = Field(default=None, ge=1, le=50)
     run_scrape: bool = True
     run_outreach: bool = True
     outreach_limit: int = Field(default=25, ge=1, le=50)
@@ -132,7 +147,12 @@ class FullPipelineRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "examples": [
-                {"mode": "tenderbase", "max_pages": 1, "outreach_limit": 25},
+                {
+                    "mode": "tenderbase",
+                    "max_pages": 1,
+                    "supplier_limit": 10,
+                    "outreach_limit": 25,
+                },
                 {
                     "mode": "input",
                     "suppliers": [
@@ -170,6 +190,15 @@ class FullPipelineRequest(BaseModel):
             "Max pages (1-50) to fetch from TenderBase GET /api/suppliers in 'tenderbase' mode."
         ),
     )
+    supplier_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description=(
+            "Max suppliers (1-50) to fetch & scrape from TenderBase in this job "
+            "(controls GET /api/suppliers perPage; defaults to outreach_limit)."
+        ),
+    )
     outreach_limit: int = Field(
         default=25,
         ge=1,
@@ -195,6 +224,7 @@ class FullPipelineRequest(BaseModel):
             mode=self.mode,
             suppliers=self.suppliers,
             max_pages=self.max_pages,
+            supplier_limit=self.supplier_limit,
             run_scrape=True,
             run_outreach=True,
             outreach_limit=self.outreach_limit,
@@ -251,8 +281,8 @@ class ScraperRequest(BaseModel):
         ge=1,
         le=50,
         description=(
-            "Stop fetching extra TenderBase pages once at least 'limit' (1-50) pending "
-            "suppliers are collected."
+            "Max suppliers (1-50) to fetch & scrape from TenderBase "
+            "(controls GET /api/suppliers perPage)."
         ),
     )
 
@@ -267,6 +297,7 @@ class ScraperRequest(BaseModel):
             mode=self.mode,
             suppliers=self.suppliers,
             max_pages=self.max_pages,
+            supplier_limit=self.limit,
             run_scrape=True,
             run_outreach=False,
             outreach_limit=self.limit,
@@ -362,6 +393,7 @@ class SupplierRunTrace(BaseModel):
     supplier_name: str
     queries_run: list[str] = Field(default_factory=list)
     urls_scraped: list[str] = Field(default_factory=list)
+    serper_credits_used: int = 0
     contacts_kept: int = 0
     contacts_filtered_hr: int = 0
     contacts_filtered_generic_email: int = 0

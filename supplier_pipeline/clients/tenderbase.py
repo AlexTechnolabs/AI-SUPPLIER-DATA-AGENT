@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -442,6 +443,24 @@ class LocalTenderBaseClient:
         )
 
 
+def _normalize_supplier_website(raw_url: str) -> str:
+    """Normalize TenderBase supplierWebsite values and drop broken TLD-less hostnames."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    parts = urlsplit(candidate)
+    host = (parts.hostname or "").lower()
+    labels = host.split(".")
+    has_tld = len(labels) >= 2 and len(labels[-1]) >= 2 and not (
+        labels[0] == "www" and len(labels) < 3
+    )
+    if parts.scheme not in {"http", "https"} or not has_tld:
+        return ""
+    netloc = host if parts.port is None else f"{host}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+
+
 class HttpTenderBaseClient:
     """Live HTTP client for TenderBase's REST endpoints."""
 
@@ -506,7 +525,7 @@ class HttpTenderBaseClient:
         if not name:
             return None
         address_parts = [
-            str(raw.get(field) or "").strip()
+            str(raw.get(field) or "").strip(" ,")
             for field in (
                 "supplierAddress",
                 "supplierCity",
@@ -518,6 +537,9 @@ class HttpTenderBaseClient:
             sup_id=str(raw["supplierId"]),
             name=name,
             address=", ".join(part for part in address_parts if part),
+            supplier_email=str(raw.get("supplierEmail") or "").strip(),
+            supplier_telephone=str(raw.get("supplierTelephone") or "").strip(),
+            supplier_website=_normalize_supplier_website(str(raw.get("supplierWebsite") or "")),
         )
 
     def _require_positive_int_id(self, raw_id: str) -> int:

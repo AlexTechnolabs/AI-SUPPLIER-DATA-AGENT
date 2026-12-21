@@ -24,79 +24,12 @@ _PIPELINE_EXAMPLES = {
             "Pulls pending unprocessed suppliers directly from TenderBase API, "
             "saves contacts, and sends outreach."
         ),
-        "value": {"mode": "tenderbase", "max_pages": 1, "outreach_limit": 25},
-    },
-    "manual_input": {
-        "summary": "Option 2: Manual Supplier Input (mode='input')",
-        "description": (
-            "Pass 1 or more suppliers manually. In live mode, sup_id must be a positive "
-            "integer TenderBase supplierId."
-        ),
         "value": {
-            "mode": "input",
-            "suppliers": [
-                {
-                    "sup_id": "347287",
-                    "name": "PDL MARINE LIMITED",
-                    "address": "42 Flathouse Road, Portsmouth, PO1 4QJ, United Kingdom",
-                }
-            ],
+            "mode": "tenderbase",
+            "max_pages": 1,
+            "supplier_limit": 10,
+            "outreach_limit": 25,
         },
-    },
-}
-
-_SCRAPER_EXAMPLES = {
-    "tenderbase_batch": {
-        "summary": "Option 1: TenderBase Batch Mode (Default)",
-        "description": (
-            "Pulls pending suppliers from TenderBase API and saves discovered contacts "
-            "(no outreach sent)."
-        ),
-        "value": {"mode": "tenderbase", "max_pages": 1, "limit": 25},
-    },
-    "manual_input": {
-        "summary": "Option 2: Manual Supplier Input (mode='input')",
-        "description": "Scrape 1 or more manual suppliers without sending outreach.",
-        "value": {
-            "mode": "input",
-            "suppliers": [
-                {
-                    "sup_id": "347287",
-                    "name": "PDL MARINE LIMITED",
-                    "address": "42 Flathouse Road, Portsmouth, PO1 4QJ, United Kingdom",
-                }
-            ],
-        },
-    },
-}
-
-_OUTREACH_EXAMPLES = {
-    "full_scrape_job": {
-        "summary": "Option 1: All Contacts in Scrape Job",
-        "description": (
-            "Sends email + LinkedIn sequentially for all pending contacts in the given "
-            "scrape job_id."
-        ),
-        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "outreach_limit": 25},
-    },
-    "single_supplier_filter": {
-        "summary": "Option 2: Single Supplier Filter (job_id + sup_id)",
-        "description": (
-            "Sends outreach only to contacts belonging to sup_id inside that scrape job_id."
-        ),
-        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "sup_id": "347287"},
-    },
-}
-
-
-_PIPELINE_EXAMPLES = {
-    "tenderbase_batch": {
-        "summary": "Option 1: TenderBase Batch Mode (Default)",
-        "description": (
-            "Pulls pending unprocessed suppliers directly from TenderBase API, "
-            "saves contacts, and sends outreach."
-        ),
-        "value": {"mode": "tenderbase", "max_pages": 1, "outreach_limit": 25},
     },
     "manual_input": {
         "summary": "Option 2: Manual Supplier Input (mode='input')",
