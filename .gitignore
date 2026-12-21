@@ -14,3 +14,4 @@ tests/
 docs/
 *.md
 .env.example
+deploy/

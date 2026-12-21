@@ -18,13 +18,34 @@ class SupplierInput(BaseModel):
 
 
 class DecisionMakerContact(BaseModel):
-    """Senior decision-maker extracted by Workflow 1 (personal email only when available)."""
+    """Senior decision-maker contact record extracted from LinkedIn and the company website."""
 
-    contact_person_name: str = Field(min_length=1)
-    designation: str = Field(min_length=1)
-    email: str | None = None
-    linkedin: str | None = None
-    phone_no: str | None = None
+    contact_person_name: str = Field(
+        min_length=1,
+        description="Full name of the decision-maker.",
+    )
+    designation: str = Field(
+        min_length=1,
+        description="Job title or role at the company.",
+    )
+    email: str | None = Field(
+        default=None,
+        description=(
+            "Decision-maker's work/contact email from the official website or snippets, "
+            "or 'Not Found'."
+        ),
+    )
+    linkedin: str | None = Field(
+        default=None,
+        description="LinkedIn profile URL (/in/...), or 'Not Found'.",
+    )
+    phone_no: str | None = Field(
+        default=None,
+        description=(
+            "Direct mobile or official company contact mobile/phone number (with country code "
+            "when available) from LinkedIn or the company website, or 'Not Found'."
+        ),
+    )
 
 
 class SupplierResearchResult(BaseModel):

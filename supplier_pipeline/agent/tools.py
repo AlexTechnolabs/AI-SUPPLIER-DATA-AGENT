@@ -155,8 +155,95 @@ def extract_contact_hints(text: str, extra_text: str = "") -> str:
     return f"{hint_block}\n\n{text}" if text else hint_block
 
 
+def _format_serper_response(payload: dict[str, Any], num_results: int) -> str:
+    """Format Serper Knowledge Graph, answer box, places, and organic results cleanly."""
+    sections: list[str] = []
+
+    kg = payload.get("knowledgeGraph")
+    if isinstance(kg, dict) and kg:
+        kg_lines = ["[Knowledge Graph]"]
+        for key, label in (
+            ("title", "Title"),
+            ("type", "Type"),
+            ("website", "Website"),
+            ("phone", "Phone"),
+            ("phoneNumber", "Phone"),
+            ("address", "Address"),
+            ("description", "Description"),
+        ):
+            val = kg.get(key)
+            if isinstance(val, str) and val.strip():
+                kg_lines.append(f"{label}: {val.strip()}")
+        attrs = kg.get("attributes")
+        if isinstance(attrs, dict):
+            for attr_k, attr_v in attrs.items():
+                if isinstance(attr_v, str) and attr_v.strip():
+                    kg_lines.append(f"{attr_k}: {attr_v.strip()}")
+        if len(kg_lines) > 1:
+            sections.append("\n".join(kg_lines))
+
+    answer_box = payload.get("answerBox")
+    if isinstance(answer_box, dict) and answer_box:
+        ab_lines = ["[Answer Box]"]
+        for key, label in (
+            ("title", "Title"),
+            ("link", "URL"),
+            ("answer", "Answer"),
+            ("snippet", "Snippet"),
+        ):
+            val = answer_box.get(key)
+            if isinstance(val, str) and val.strip():
+                ab_lines.append(f"{label}: {val.strip()}")
+        if len(ab_lines) > 1:
+            sections.append("\n".join(ab_lines))
+
+    places = payload.get("places")
+    if isinstance(places, list) and places:
+        place_lines = ["[Local Places]"]
+        for place in places[:3]:
+            if not isinstance(place, dict):
+                continue
+            parts: list[str] = []
+            for key, label in (
+                ("title", "Title"),
+                ("website", "Website"),
+                ("phoneNumber", "Phone"),
+                ("phone", "Phone"),
+                ("address", "Address"),
+            ):
+                val = place.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(f"{label}: {val.strip()}")
+            if parts:
+                place_lines.append("- " + " | ".join(parts))
+        if len(place_lines) > 1:
+            sections.append("\n".join(place_lines))
+
+    organic: list[dict[str, Any]] = payload.get("organic") or []
+    if organic:
+        org_lines: list[str] = []
+        for item in organic[:num_results]:
+            title = item.get("title", "")
+            link = item.get("link", "")
+            snippet = item.get("snippet", "")
+            entry = f"- {title}\n  URL: {link}\n  Snippet: {snippet}"
+            sitelinks = item.get("sitelinks")
+            if isinstance(sitelinks, list) and sitelinks:
+                sl_parts = [
+                    f"{sl.get('title', '').strip()} ({sl.get('link', '').strip()})".strip()
+                    for sl in sitelinks[:4]
+                    if isinstance(sl, dict) and str(sl.get("link", "")).strip()
+                ]
+                if sl_parts:
+                    entry += f"\n  Sitelinks: {', '.join(sl_parts)}"
+            org_lines.append(entry)
+        sections.append("\n".join(org_lines))
+
+    return "\n\n".join(sections) if sections else "NO_RESULTS"
+
+
 async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
-    """Search Google via Serper (deduplicated per supplier run) and return top 5 snippets."""
+    """Search Google via Serper and return Knowledge Graph, places, and organic snippets."""
     normalized = " ".join(query.strip().split())
     if not normalized:
         return "EMPTY_QUERY: Provide a non-empty search query."
@@ -191,17 +278,11 @@ async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
         )
     except httpx.TransportError as exc:
         return f"SEARCH_FAILED (network error): {exc}. Finish with existing evidence."
-    organic: list[dict[str, Any]] = resp.json().get("organic") or []
-    if not organic:
+    formatted = _format_serper_response(resp.json(), deps.settings.serper_num_results)
+    if formatted == "NO_RESULTS":
         return "NO_RESULTS"
 
-    lines: list[str] = []
-    for item in organic[: deps.settings.serper_num_results]:
-        title = item.get("title", "")
-        link = item.get("link", "")
-        snippet = item.get("snippet", "")
-        lines.append(f"- {title}\n  URL: {link}\n  Snippet: {snippet}")
-    text = "\n".join(lines)[: deps.settings.serper_max_chars]
+    text = formatted[: deps.settings.serper_max_chars]
     deps.evidence.append(f"[Search: {normalized}]\n{text}")
     return text
 
@@ -255,11 +336,23 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
                 break
             await asyncio.sleep(0.3)
 
+    if jina_error == "HTTP 422" and clean_url.startswith("https://"):
+        http_alt_url = f"http://{clean_url[len('https://'):]}"
+        deps.seen_urls.add(http_alt_url.rstrip("/").lower())
+        http_jina_url = f"{deps.settings.jina_reader_base.rstrip('/')}/{http_alt_url}"
+        try:
+            alt_resp = await deps.http_client.get(http_jina_url, headers=headers)
+            alt_resp.raise_for_status()
+            resp = alt_resp
+            jina_error = None
+        except httpx.HTTPError:
+            pass
+
     if jina_error is not None:
-        raw_hints = extract_contact_hints("", extra_text=raw_html_text).strip()
-        if raw_hints:
+        if raw_html_text:
+            enriched_raw = extract_contact_hints(raw_html_text)
             content = (
-                f"Jina returned {jina_error}; extracted hints from raw HTML:\n{raw_hints}"
+                f"Jina returned {jina_error}; fallback text from raw HTML:\n{enriched_raw}"
             )[: deps.settings.scrape_max_chars]
             deps.evidence.append(f"[Scraped: {clean_url}]\n{content}")
             return content

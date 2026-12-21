@@ -13,7 +13,8 @@ DECISION_MAKER_INSTRUCTIONS = (
     "page to understand their product, value proposition, and contact details (email and "
     "mobile/phone number).\n"
     "3. Combine the LinkedIn search snippet data and website details, then return the final "
-    "structured contact record.\n"
+    "structured contact record (if the official website lists a general contact mobile/phone "
+    "number and no individual phone is listed, attach it to the primary decision-maker).\n"
     'Never guess URLs or emails. If a field is not found, leave it as "Not Found".'
 )
 
@@ -23,7 +24,7 @@ def build_supplier_prompt(supplier: SupplierInput) -> str:
     lines = [
         "Find the founder OR Bid & Tender Roles OR Procurement & Sourcing Roles OR "
         "Contracts & Commercial Roles OR Leadership Roles OR CFO for the supplier below, "
-        "get their LinkedIn profile URL, title, personal email, and phone number, and return "
+        "get their LinkedIn profile URL, title, contact email, and mobile/phone number, and return "
         "the structured contact details.",
         f"Supplier Name: {supplier.name}",
     ]

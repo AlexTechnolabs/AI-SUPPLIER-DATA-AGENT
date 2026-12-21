@@ -60,7 +60,7 @@ async def google_search(ctx: RunContext[ScrapeDeps], query: str) -> str:
 async def scrape_website(ctx: RunContext[ScrapeDeps], url: str) -> str:
     """Fetches clean Markdown text from any public webpage URL.
 
-    Pass the full URL starting with https://.
+    Pass the full URL starting with https:// or http://.
     """
     return await scrape_website_jina(ctx.deps, url)
 
