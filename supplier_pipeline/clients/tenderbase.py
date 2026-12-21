@@ -480,7 +480,8 @@ class HttpTenderBaseClient:
 
     def _headers(self) -> dict[str, str]:
         headers = {
-            "Accept": "application/json",
+            # Include */* so Apache MultiViews (api.php -> text/html) does not return HTTP 406.
+            "Accept": "application/json, */*;q=0.8",
             "Content-Type": "application/json",
         }
         if self._origin:

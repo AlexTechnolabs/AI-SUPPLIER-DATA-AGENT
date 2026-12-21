@@ -204,28 +204,45 @@ async def execute_pipeline_job(
                     suppliers_scraped += 1
 
                     saved_for_supplier: list[ContactRecord] = []
-                    for dm in contacts:
-                        saved = await tb.upsert_supplier_contact(
-                            ContactRecord(
-                                sup_id=supplier.sup_id,
-                                contact_person_name=dm.contact_person_name,
-                                designation=dm.designation,
-                                email=dm.email,
-                                linkedin=dm.linkedin,
-                                phone_no=dm.phone_no,
+                    try:
+                        for dm in contacts:
+                            saved = await tb.upsert_supplier_contact(
+                                ContactRecord(
+                                    sup_id=supplier.sup_id,
+                                    contact_person_name=dm.contact_person_name,
+                                    designation=dm.designation,
+                                    email=dm.email,
+                                    linkedin=dm.linkedin,
+                                    phone_no=dm.phone_no,
+                                )
                             )
-                        )
-                        contacts_saved += 1
-                        saved_for_supplier.append(saved)
-                        # Keep stored ContactRecord so outreach sees prior Sent/Skipped statuses.
-                        outreach_items.append((supplier, saved))
+                            contacts_saved += 1
+                            saved_for_supplier.append(saved)
+                            # Keep stored ContactRecord so outreach sees prior statuses.
+                            outreach_items.append((supplier, saved))
 
-                    if trace.error is None and (
-                        isinstance(tb, LocalTenderBaseClient)
-                        or (supplier.sup_id.isdigit() and int(supplier.sup_id) > 0)
-                    ):
-                        processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
-                        await tb.mark_supplier_processed(supplier.sup_id, processed_code)
+                        if trace.error is None and (
+                            isinstance(tb, LocalTenderBaseClient)
+                            or (supplier.sup_id.isdigit() and int(supplier.sup_id) > 0)
+                        ):
+                            processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
+                            await tb.mark_supplier_processed(supplier.sup_id, processed_code)
+                    except Exception as save_exc:
+                        err_msg = (
+                            f"{trace.error}; {save_exc}" if trace.error else str(save_exc)
+                        )
+                        failed_trace = trace.model_copy(
+                            update={"contacts": saved_for_supplier, "error": err_msg}
+                        )
+                        append_supplier_trace(settings.run_logs_dir, job_id, failed_trace)
+                        update_run(
+                            settings.run_logs_dir,
+                            job_id,
+                            pages_fetched=pages_fetched,
+                            suppliers_scraped=suppliers_scraped,
+                            contacts_saved=contacts_saved,
+                        )
+                        raise
 
                     trace = trace.model_copy(update={"contacts": saved_for_supplier})
                     append_supplier_trace(settings.run_logs_dir, job_id, trace)
