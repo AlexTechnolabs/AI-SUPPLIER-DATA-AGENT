@@ -1,7 +1,7 @@
 """Deterministic post-scrape filters for decision-maker titles, personal emails, and LinkedIn."""
 
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from supplier_pipeline.core.models import DecisionMakerContact
 
@@ -72,8 +72,11 @@ def sanitize_personal_email(email: str | None) -> tuple[str | None, bool]:
     return cleaned.lower(), False
 
 
+_SAFE_LINKEDIN_SLUG_RE = re.compile(r"^[\w\-]{1,100}$")
+
+
 def normalize_linkedin_url(url: str | None) -> str | None:
-    """Normalize valid LinkedIn URLs and drop malformed or non-LinkedIn URLs."""
+    """Normalize valid LinkedIn URLs and drop malformed, traversal, or non-LinkedIn URLs."""
     if not url:
         return None
     parts = urlsplit(url.strip())
@@ -85,6 +88,13 @@ def normalize_linkedin_url(url: str | None) -> str | None:
     clean_path = parts.path.rstrip("/")
     if not clean_path:
         return None
+    decoded_path = unquote(clean_path)
+    if any(bad in decoded_path for bad in ("..", "\\", "\x00", "?", "#")):
+        return None
+    if clean_path.lower().startswith("/in/"):
+        slug = unquote(clean_path[4:])
+        if not _SAFE_LINKEDIN_SLUG_RE.fullmatch(slug):
+            return None
     return urlunsplit((parts.scheme, host, clean_path, "", ""))
 
 

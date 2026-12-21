@@ -12,9 +12,21 @@ ResolvedMode = Literal["tenderbase", "input"]
 class SupplierInput(BaseModel):
     """Supplier metadata from TenderBase Supplier List API or direct JSON request."""
 
-    sup_id: str = ""
-    name: str = Field(min_length=1)
-    address: str = ""
+    sup_id: str = Field(
+        default="",
+        description=(
+            "TenderBase positive integer supplierId (e.g. '347287') in live mode; "
+            "optional in local mock mode."
+        ),
+    )
+    name: str = Field(
+        min_length=1,
+        description="Official company or supplier name to research.",
+    )
+    address: str = Field(
+        default="",
+        description="Supplier address/city/postcode/country to disambiguate search results.",
+    )
 
 
 class DecisionMakerContact(BaseModel):
@@ -87,7 +99,7 @@ def _validate_input_mode_targets(
 
 
 class PipelineRequest(BaseModel):
-    """Request body for `POST /run-supplier-pipeline` (TenderBase batch or direct JSON list)."""
+    """Internal job payload consumed by PipelineWorker across all pipeline routes."""
 
     mode: Literal["auto", "tenderbase", "input"] = "auto"
     suppliers: list[SupplierInput] | None = None
@@ -114,14 +126,135 @@ class PipelineRequest(BaseModel):
         return "tenderbase"
 
 
+class FullPipelineRequest(BaseModel):
+    """Public request body for `POST /run-supplier-pipeline` (batch or direct list)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"mode": "tenderbase", "max_pages": 1, "outreach_limit": 25},
+                {
+                    "mode": "input",
+                    "suppliers": [
+                        {
+                            "sup_id": "347287",
+                            "name": "PDL MARINE LIMITED",
+                            "address": "42 Flathouse Road, Portsmouth, PO1 4QJ, United Kingdom",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+
+    mode: Literal["auto", "tenderbase", "input"] = Field(
+        default="auto",
+        description=(
+            "Supplier source: 'tenderbase' pulls pending suppliers from TenderBase API; "
+            "'input' uses manual 'suppliers' list; 'auto' (default) uses 'tenderbase' "
+            "unless 'suppliers' is provided."
+        ),
+    )
+    suppliers: list[SupplierInput] | None = Field(
+        default=None,
+        description=(
+            "Manual supplier list (required when mode='input'; omit or null for "
+            "TenderBase batch mode)."
+        ),
+    )
+    max_pages: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description=(
+            "Max pages (1-50) to fetch from TenderBase GET /api/suppliers in 'tenderbase' mode."
+        ),
+    )
+    outreach_limit: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Max contacts (1-50) to send email/LinkedIn outreach to in this job.",
+    )
+    dry_run: bool | None = Field(
+        default=None,
+        description=(
+            "Test flag (defaults to .env DRY_RUN=false). Set true to scrape & save contacts "
+            "without sending real emails or LinkedIn invites."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_input_mode(self) -> "FullPipelineRequest":
+        _validate_input_mode_targets(self.mode, self.suppliers)
+        return self
+
+    def to_pipeline_request(self) -> PipelineRequest:
+        """Convert to a full scrape+outreach PipelineRequest."""
+        return PipelineRequest(
+            mode=self.mode,
+            suppliers=self.suppliers,
+            max_pages=self.max_pages,
+            run_scrape=True,
+            run_outreach=True,
+            outreach_limit=self.outreach_limit,
+            dry_run=self.dry_run,
+        )
+
+
 class ScraperRequest(BaseModel):
     """Request body for `POST /run-scraper` (Workflow 1 discovery & save only)."""
 
-    mode: Literal["auto", "tenderbase", "input"] = "auto"
-    suppliers: list[SupplierInput] | None = None
-    max_pages: int = Field(default=5, ge=1, le=50)
-    limit: int = Field(default=25, ge=1, le=50)
-    dry_run: bool | None = None
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"mode": "tenderbase", "max_pages": 1, "limit": 25},
+                {
+                    "mode": "input",
+                    "suppliers": [
+                        {
+                            "sup_id": "347287",
+                            "name": "PDL MARINE LIMITED",
+                            "address": "42 Flathouse Road, Portsmouth, PO1 4QJ, United Kingdom",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+
+    mode: Literal["auto", "tenderbase", "input"] = Field(
+        default="auto",
+        description=(
+            "Supplier source: 'tenderbase' pulls pending suppliers from TenderBase API; "
+            "'input' uses manual 'suppliers' list; 'auto' (default) uses 'tenderbase' "
+            "unless 'suppliers' is provided."
+        ),
+    )
+    suppliers: list[SupplierInput] | None = Field(
+        default=None,
+        description=(
+            "Manual supplier list (required when mode='input'; omit or null for "
+            "TenderBase batch mode)."
+        ),
+    )
+    max_pages: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description=(
+            "Max pages (1-50) to fetch from TenderBase GET /api/suppliers in 'tenderbase' mode."
+        ),
+    )
+    limit: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description=(
+            "Stop fetching extra TenderBase pages once at least 'limit' (1-50) pending "
+            "suppliers are collected."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "ScraperRequest":
@@ -137,7 +270,6 @@ class ScraperRequest(BaseModel):
             run_scrape=True,
             run_outreach=False,
             outreach_limit=self.limit,
-            dry_run=self.dry_run,
         )
 
 
@@ -157,10 +289,31 @@ class OutreachRequest(BaseModel):
     job_id: str | None = Field(
         default=None,
         validation_alias=AliasChoices("job_id", "source_job_id"),
+        description=(
+            "32-char hex job_id returned by POST /run-scraper (required in live TenderBase "
+            "mode; also accepts alias 'source_job_id')."
+        ),
     )
-    sup_id: str | None = None
-    outreach_limit: int = Field(default=25, ge=1, le=50)
-    dry_run: bool | None = None
+    sup_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional supplier ID filter: send outreach only to contacts for this sup_id "
+            "inside job_id."
+        ),
+    )
+    outreach_limit: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Max contacts (1-50) from the scrape job to message in this run.",
+    )
+    dry_run: bool | None = Field(
+        default=None,
+        description=(
+            "Test flag (defaults to .env DRY_RUN=false). Set true to simulate outreach "
+            "without sending real emails or LinkedIn invites."
+        ),
+    )
 
     @model_validator(mode="after")
     def _normalize_ids(self) -> "OutreachRequest":

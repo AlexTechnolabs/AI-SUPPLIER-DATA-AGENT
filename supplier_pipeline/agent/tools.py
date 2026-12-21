@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import httpcore
 import httpx
 
 from supplier_pipeline.agent.filters import (
@@ -17,6 +18,10 @@ from supplier_pipeline.agent.filters import (
 )
 from supplier_pipeline.core.config import Settings
 
+_RAW_HTML_MAX_BYTES = 512 * 1024
+_ALLOWED_RAW_CONTENT_TYPES = frozenset(
+    {"text/html", "text/plain", "application/xhtml+xml"}
+)
 _SERPER_URL = "https://google.serper.dev/search"
 _LINKEDIN_IN_RE = re.compile(
     r"https?://(?:[\w-]+\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+",
@@ -56,6 +61,34 @@ def _is_disallowed_ip(ip_text: str) -> bool:
     )
 
 
+def _resolve_public_ip(host: str) -> str:
+    """Validate host resolves exclusively to public IPs and return the first pinned IP."""
+    clean_host = host.strip().lower()
+    is_ip_literal = True
+    try:
+        ipaddress.ip_address(clean_host)
+    except ValueError:
+        is_ip_literal = False
+
+    if is_ip_literal:
+        if _is_disallowed_ip(clean_host):
+            raise ValueError("BLOCKED_SSRF: Private or loopback IP targets are forbidden.")
+        return clean_host
+
+    # Resolve host via DNS (2-arg call keeps test monkeypatches compatible) and reject private IPs.
+    try:
+        infos = socket.getaddrinfo(clean_host, None)
+    except socket.gaierror as dns_exc:
+        raise ValueError(f"UNRESOLVABLE_HOST: Could not resolve {clean_host}.") from dns_exc
+    if not infos:
+        raise ValueError(f"UNRESOLVABLE_HOST: No addresses returned for {clean_host}.")
+    for info in infos:
+        resolved_ip = info[4][0].split("%", 1)[0]
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError("BLOCKED_SSRF: Host resolves to a private or loopback IP.")
+    return infos[0][4][0].split("%", 1)[0]
+
+
 def validate_scrape_url(url: str) -> str:
     """Block LinkedIn URLs, non-HTTP schemes, and private/loopback SSRF targets."""
     parts = urlsplit(url.strip())
@@ -69,40 +102,90 @@ def validate_scrape_url(url: str) -> str:
             "Use google_search snippets instead."
         )
 
-    is_ip_literal = True
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        is_ip_literal = False
-
-    if is_ip_literal:
-        if _is_disallowed_ip(host):
-            raise ValueError("BLOCKED_SSRF: Private or loopback IP targets are forbidden.")
-    else:
-        # Resolve host via DNS and reject if any A/AAAA record points to a private network.
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except socket.gaierror as dns_exc:
-            raise ValueError(f"UNRESOLVABLE_HOST: Could not resolve {host}.") from dns_exc
-        if not infos:
-            raise ValueError(f"UNRESOLVABLE_HOST: No addresses returned for {host}.")
-        for info in infos:
-            resolved_ip = info[4][0].split("%", 1)[0]
-            if _is_disallowed_ip(resolved_ip):
-                raise ValueError("BLOCKED_SSRF: Host resolves to a private or loopback IP.")
-
+    _resolve_public_ip(host)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
 
 
+class _SSRFSafeNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Resolve DNS off-loop and connect directly to the verified public IP (blocks rebinding)."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            pinned_ip = await asyncio.to_thread(_resolve_public_ip, host)
+        except ValueError as exc:
+            raise httpcore.ConnectError(str(exc)) from exc
+        return await self._inner.connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("BLOCKED_SSRF: Unix domain sockets are forbidden.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _ensure_ssrf_safe_client(http_client: httpx.AsyncClient) -> None:
+    """Wrap the real httpcore network backend to pin DNS to validated public IPs."""
+    pool = getattr(getattr(http_client, "_transport", None), "_pool", None)
+    backend = getattr(pool, "_network_backend", None)
+    if (
+        pool is not None
+        and isinstance(backend, httpcore.AsyncNetworkBackend)
+        and not isinstance(backend, _SSRFSafeNetworkBackend)
+    ):
+        pool._network_backend = _SSRFSafeNetworkBackend(backend)
+
+
 async def _fetch_raw_html_contact_text(http_client: httpx.AsyncClient, url: str) -> str:
-    """Fetch visible raw HTML text (headers/footers) fail-open so regex hints catch nav contacts."""
+    """Stream visible raw HTML text (headers/footers) fail-open with type and 512 KB byte caps."""
+    _ensure_ssrf_safe_client(http_client)
     try:
-        resp = await http_client.get(url, follow_redirects=False, timeout=10.0)
-        if resp.status_code != 200:
-            return ""
+        async with http_client.stream("GET", url, follow_redirects=False, timeout=10.0) as resp:
+            if resp.status_code != 200:
+                return ""
+            content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type and content_type not in _ALLOWED_RAW_CONTENT_TYPES:
+                return ""
+            chunks: list[bytes] = []
+            bytes_read = 0
+            async for chunk in resp.aiter_bytes():
+                remaining = _RAW_HTML_MAX_BYTES - bytes_read
+                if remaining <= 0:
+                    break
+                piece = chunk[:remaining]
+                chunks.append(piece)
+                bytes_read += len(piece)
+                if bytes_read >= _RAW_HTML_MAX_BYTES:
+                    break
+            raw_bytes = b"".join(chunks)
+            encoding = resp.encoding or "utf-8"
+            try:
+                raw_text = raw_bytes.decode(encoding, errors="replace")
+            except LookupError:
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
     except httpx.HTTPError:
         return ""
-    cleaned = _STRIP_HTML_BLOCKS_RE.sub(" ", resp.text)
+    cleaned = _STRIP_HTML_BLOCKS_RE.sub(" ", raw_text)
     return " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
 
 
@@ -290,9 +373,10 @@ async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
 async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
     """Fetch clean Markdown via Jina Reader for company websites (blocks LinkedIn & SSRF)."""
     try:
-        clean_url = validate_scrape_url(url)
+        clean_url = await asyncio.to_thread(validate_scrape_url, url)
     except ValueError as exc:
         return str(exc)
+    _ensure_ssrf_safe_client(deps.http_client)
 
     key = clean_url.rstrip("/").lower()
     if key in deps.seen_urls:

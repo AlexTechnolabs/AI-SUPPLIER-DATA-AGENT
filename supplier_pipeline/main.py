@@ -15,6 +15,21 @@ from supplier_pipeline.pipeline.worker import (
     TenderBaseFactory,
 )
 
+_API_DESCRIPTION = """
+### Access Control (`Origin` HTTP Header)
+All endpoints except `GET /health` require an allowed `Origin` (or `Referer`) **HTTP header**
+matching `.env` `ALLOWED_ORIGINS` (not in the JSON request body).
+Browsers send this header automatically; backend/cron/Postman callers must pass
+`-H "Origin: https://tenderbase.co.uk"`.
+
+### Two Supplier Modes (`/run-supplier-pipeline` & `/run-scraper`)
+1. **`mode: "tenderbase"`** *(or default `"auto"` / `{}`)* — fetches pending unprocessed suppliers
+   directly from TenderBase `GET /api/suppliers`.
+2. **`mode: "input"`** — runs only on the manual `suppliers` JSON list provided in the request body.
+   In live TenderBase mode (`TENDERBASE_USE_MOCK=false`), `sup_id` must be the positive integer
+   TenderBase `supplierId` (e.g. `"347287"`).
+"""
+
 
 def create_app(
     settings: Settings | None = None,
@@ -43,7 +58,11 @@ def create_app(
             if obs_active:
                 shutdown_observability()
 
-    fastapi_app = FastAPI(title="TenderBase Supplier Connect", lifespan=lifespan)
+    fastapi_app = FastAPI(
+        title="TenderBase Supplier Connect",
+        description=_API_DESCRIPTION,
+        lifespan=lifespan,
+    )
     if allowed := cfg.parsed_allowed_origins():
         fastapi_app.add_middleware(
             CORSMiddleware,

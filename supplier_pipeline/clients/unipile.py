@@ -2,13 +2,14 @@
 
 import re
 from typing import Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
 from supplier_pipeline.core.config import Settings
 
-_IN_SLUG_RE = re.compile(r"^/in/([^/]+)", re.IGNORECASE)
+_IN_SLUG_RE = re.compile(r"^/in/([^/]+)$", re.IGNORECASE)
+_SAFE_DECODED_SLUG_RE = re.compile(r"^[\w\-]{1,100}$")
 
 
 class LinkedInRateLimitError(RuntimeError):
@@ -25,11 +26,13 @@ def extract_linkedin_slug(linkedin_url: str | None) -> str | None:
         return None
     if "/company/" in parts.path.lower():
         return None
-    match = _IN_SLUG_RE.match(parts.path)
+    match = _IN_SLUG_RE.match(parts.path.rstrip("/"))
     if not match:
         return None
     slug = unquote(match.group(1)).strip()
-    return slug or None
+    if not slug or not _SAFE_DECODED_SLUG_RE.fullmatch(slug):
+        return None
+    return slug
 
 
 async def send_invite(
@@ -59,8 +62,9 @@ async def send_invite(
     own_client = http_client is None
     client = httpx.AsyncClient(timeout=20.0) if own_client else http_client
     try:
+        safe_slug = quote(slug, safe="-_")
         lookup = await client.get(
-            f"{dsn}/api/v1/users/{slug}",
+            f"{dsn}/api/v1/users/{safe_slug}",
             params={"account_id": settings.unipile_account_id},
             headers=headers,
         )

@@ -14,8 +14,12 @@ def make_origin_dependency(cfg: Settings) -> Callable[..., None]:
     allowed = set(cfg.parsed_allowed_origins())
 
     def require_origin(
-        origin: Annotated[str | None, Header(alias="Origin")] = None,
-        referer: Annotated[str | None, Header(alias="Referer")] = None,
+        origin: Annotated[
+            str | None, Header(alias="Origin", include_in_schema=False)
+        ] = None,
+        referer: Annotated[
+            str | None, Header(alias="Referer", include_in_schema=False)
+        ] = None,
     ) -> None:
         # Fail closed when ALLOWED_ORIGINS is not configured in the environment.
         if not allowed:
