@@ -1,6 +1,7 @@
 """Single-process asyncio.Queue sequential pipeline worker (no threads/locks)."""
 
 import asyncio
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -216,6 +217,7 @@ async def execute_pipeline_job(
                 suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
                 for supplier in suppliers:
                     agent_trace_entries: list[dict[str, Any]] = []
+                    scrape_t0 = time.perf_counter()
                     try:
                         if scraper_fn is None:
                             contacts, trace = await scrape_supplier_decision_makers(
@@ -232,6 +234,8 @@ async def execute_pipeline_job(
                             supplier_name=supplier.name,
                             error=str(exc),
                         )
+                    duration_sec = round(time.perf_counter() - scrape_t0, 2)
+                    trace = trace.model_copy(update={"duration_sec": duration_sec})
                     if agent_trace_entries:
                         append_agent_trace(
                             settings.run_logs_dir,

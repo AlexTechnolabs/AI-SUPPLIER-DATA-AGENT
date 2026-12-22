@@ -428,6 +428,7 @@ class SupplierRunTrace(BaseModel):
     contacts_filtered_generic_email: int = 0
     contacts: list[ContactRecord] = Field(default_factory=list)
     usage: AgentUsageStats = Field(default_factory=AgentUsageStats)
+    duration_sec: float = 0.0
     supplier_connect_results: list[dict[str, str]] = Field(default_factory=list)
     error: str | None = None
 
