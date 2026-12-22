@@ -42,6 +42,48 @@ ScraperFn = Callable[
 ]
 SupplierConnectFn = Callable[..., Awaitable[SupplierConnectSummary]]
 TenderBaseFactory = Callable[[Settings], TenderBaseClient]
+ProgressFn = Callable[[dict[str, Any]], None]
+
+_MAX_LIVE_EVENTS = 40
+
+
+def _job_mode_label(req: PipelineRequest) -> str:
+    if req.run_scrape and req.run_supplier_connect:
+        return "full"
+    return "scraper" if req.run_scrape else "connect"
+
+
+def _emit(on_progress: ProgressFn | None, event: dict[str, Any]) -> None:
+    if on_progress is not None:
+        on_progress(event)
+
+
+def _initial_live_state() -> dict[str, Any]:
+    return {
+        "state": "idle",
+        "active_job_id": None,
+        "mode": None,
+        "dry_run": False,
+        "phase": "idle",
+        "phase_index": -1,
+        "active_station": None,
+        "bubble_station": "research",
+        "bubble_text": "Waiting for job",
+        "headline": "Idle. Waiting for a pipeline request on the server.",
+        "queue_depth": 0,
+        "queued_jobs": [],
+        "counts": {
+            "total_suppliers": 0,
+            "queued_suppliers": 0,
+            "researched": 0,
+            "saved": 0,
+            "connected": 0,
+            "api_calls": 0,
+        },
+        "suppliers": [],
+        "recent_events": [],
+        "updated_at": utc_now_iso(),
+    }
 
 
 async def _collect_suppliers(
@@ -180,6 +222,7 @@ async def execute_pipeline_job(
     tenderbase: TenderBaseClient | None = None,
     scraper_fn: ScraperFn | None = None,
     supplier_connect_fn: SupplierConnectFn | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> JobStatusResponse:
     """Execute Workflow 1 (scrape + save) and/or Workflow 2 (supplier connect) for one job."""
     tb = create_tenderbase_client(settings) if tenderbase is None else tenderbase
@@ -194,6 +237,15 @@ async def execute_pipeline_job(
         job_id,
         status="running",
         started_at=utc_now_iso(),
+    )
+    _emit(
+        on_progress,
+        {
+            "event": "job_started",
+            "job_id": job_id,
+            "mode": _job_mode_label(req),
+            "dry_run": effective_dry_run,
+        },
     )
 
     tracer = get_tracer("supplier_pipeline.worker")
@@ -214,8 +266,52 @@ async def execute_pipeline_job(
             contacts_saved = 0
 
             if req.run_scrape:
-                suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
+                if req.sup_id and not req.suppliers:
+                    sup, existing_contacts = await tb.fetch_supplier_with_contacts(req.sup_id)
+                    if sup.is_processed == 0 and not existing_contacts:
+                        suppliers, pages_fetched = [sup], 0
+                    else:
+                        # Skip scraping when already processed or contacts exist (no duplicates).
+                        suppliers, pages_fetched = [], 0
+                        existing_trace = SupplierRunTrace(
+                            sup_id=sup.sup_id,
+                            supplier_name=sup.name,
+                            contacts_kept=len(existing_contacts),
+                            contacts=existing_contacts,
+                        )
+                        append_supplier_trace(settings.run_logs_dir, job_id, existing_trace)
+                        connect_items.extend((sup, c) for c in existing_contacts)
+                else:
+                    suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
+                loaded_suppliers = (
+                    suppliers
+                    if suppliers
+                    else (
+                        [SupplierInput(sup_id=req.sup_id, name=connect_items[0][0].name)]
+                        if connect_items and req.sup_id
+                        else []
+                    )
+                )
+                _emit(
+                    on_progress,
+                    {
+                        "event": "suppliers_loaded",
+                        "mode": req.resolve_mode(),
+                        "suppliers": [
+                            {"index": idx, "sup_id": s.sup_id, "name": s.name, "stage": "queued"}
+                            for idx, s in enumerate(loaded_suppliers, start=1)
+                        ],
+                    },
+                )
                 for supplier in suppliers:
+                    _emit(
+                        on_progress,
+                        {
+                            "event": "scrape_start",
+                            "sup_id": supplier.sup_id,
+                            "name": supplier.name,
+                        },
+                    )
                     agent_trace_entries: list[dict[str, Any]] = []
                     scrape_t0 = time.perf_counter()
                     try:
@@ -288,6 +384,17 @@ async def execute_pipeline_job(
 
                     trace = trace.model_copy(update={"contacts": saved_for_supplier})
                     append_supplier_trace(settings.run_logs_dir, job_id, trace)
+                    _emit(
+                        on_progress,
+                        {
+                            "event": "scrape_done",
+                            "sup_id": supplier.sup_id,
+                            "name": supplier.name,
+                            "saved_contacts": len(saved_for_supplier),
+                            "had_error": trace.error is not None,
+                            "run_connect": req.run_supplier_connect,
+                        },
+                    )
                     update_run(
                         settings.run_logs_dir,
                         job_id,
@@ -297,15 +404,39 @@ async def execute_pipeline_job(
                     )
             elif req.run_supplier_connect:
                 connect_items = await _collect_supplier_connect_items(req, tb, settings)
+                seen_sup: dict[str, str] = {}
+                for sup, _ in connect_items:
+                    seen_sup.setdefault(sup.sup_id, sup.name)
+                _emit(
+                    on_progress,
+                    {
+                        "event": "suppliers_loaded",
+                        "mode": "connect",
+                        "suppliers": [
+                            {"index": idx, "sup_id": sid, "name": sname, "stage": "queued"}
+                            for idx, (sid, sname) in enumerate(seen_sup.items(), start=1)
+                        ],
+                    },
+                )
 
             if req.run_supplier_connect and connect_items:
-                summary = await supplier_connect(
-                    connect_items,
-                    tb,
-                    settings,
-                    dry_run=effective_dry_run,
-                    limit=req.supplier_connect_limit,
-                )
+                if supplier_connect_fn is None:
+                    summary = await supplier_connect(
+                        connect_items,
+                        tb,
+                        settings,
+                        dry_run=effective_dry_run,
+                        limit=req.supplier_connect_limit,
+                        on_event=on_progress,
+                    )
+                else:
+                    summary = await supplier_connect(
+                        connect_items,
+                        tb,
+                        settings,
+                        dry_run=effective_dry_run,
+                        limit=req.supplier_connect_limit,
+                    )
                 if req.source_job_id and not effective_dry_run and summary.updated_contacts:
                     _sync_source_run_contacts(
                         settings.run_logs_dir,
@@ -346,6 +477,14 @@ async def execute_pipeline_job(
                         for sup_id, contacts_list in sup_contacts.items()
                     ]
                 final_status = "stopped_rate_limit" if summary.stopped_rate_limit else "completed"
+                _emit(
+                    on_progress,
+                    {
+                        "event": "job_finished",
+                        "job_id": job_id,
+                        "status": final_status,
+                    },
+                )
                 job_span.set_attributes(
                     {
                         "job.status": final_status,
@@ -377,6 +516,10 @@ async def execute_pipeline_job(
                     "contacts_saved": contacts_saved,
                 }
             )
+            _emit(
+                on_progress,
+                {"event": "job_finished", "job_id": job_id, "status": "completed"},
+            )
             return update_run(
                 settings.run_logs_dir,
                 job_id,
@@ -391,6 +534,10 @@ async def execute_pipeline_job(
         except Exception as exc:
             job_span.record_exception(exc)
             job_span.set_attribute("job.status", "failed")
+            _emit(
+                on_progress,
+                {"event": "job_finished", "job_id": job_id, "status": "failed"},
+            )
             return update_run(
                 settings.run_logs_dir,
                 job_id,
@@ -419,14 +566,282 @@ class PipelineWorker:
         self._supplier_connect_fn = supplier_connect_fn
         self._queue: asyncio.Queue[tuple[str, PipelineRequest]] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
+        self._queued_jobs: list[dict[str, Any]] = []
+        self._event_seq = 0
+        self._live: dict[str, Any] = _initial_live_state()
 
     @property
     def queue_depth(self) -> int:
         """Return number of jobs currently waiting in the in-process queue."""
         return self._queue.qsize()
 
+    def get_live_status(self) -> dict[str, Any]:
+        """Return a PII-free snapshot of the active job, waiting queue, and supplier progress."""
+        return {
+            **self._live,
+            "queue_depth": self._queue.qsize(),
+            "queued_jobs": [dict(j) for j in self._queued_jobs],
+            "counts": dict(self._live["counts"]),
+            "suppliers": [dict(s) for s in self._live["suppliers"]],
+            "recent_events": [dict(e) for e in self._live["recent_events"]],
+        }
+
+    def _record_event(
+        self, method: str, path: str, status_code: int, meaning: str, *, error: bool = False
+    ) -> None:
+        self._event_seq += 1
+        events: list[dict[str, Any]] = self._live["recent_events"]
+        events.insert(
+            0,
+            {
+                "seq": self._event_seq,
+                "method": method,
+                "path": path,
+                "status": status_code,
+                "error": error,
+                "meaning": meaning,
+            },
+        )
+        if len(events) > _MAX_LIVE_EVENTS:
+            del events[_MAX_LIVE_EVENTS:]
+        self._live["counts"]["api_calls"] = self._event_seq
+
+    def _set_supplier_stage(self, sup_id: str, stage: str) -> dict[str, Any] | None:
+        for sup in self._live["suppliers"]:
+            if sup["sup_id"] == sup_id:
+                sup["stage"] = stage
+                return sup
+        return None
+
+    def _recount_queued(self) -> None:
+        self._live["counts"]["queued_suppliers"] = sum(
+            1 for s in self._live["suppliers"] if s["stage"] == "queued"
+        )
+
+    def _on_progress(self, payload: dict[str, Any]) -> None:
+        # Strict PII-free live state updates: never store emails, phones, LinkedIn URLs, or names.
+        ev = payload.get("event")
+        now = utc_now_iso()
+        self._live["updated_at"] = now
+
+        if ev == "job_started":
+            mode = payload["mode"]
+            route = (
+                "/run-scraper"
+                if mode == "scraper"
+                else "/run-supplier-connect"
+                if mode == "connect"
+                else "/run-supplier-pipeline"
+            )
+            self._event_seq = 0
+            self._live = _initial_live_state()
+            self._live.update(
+                {
+                    "state": "running",
+                    "active_job_id": payload["job_id"],
+                    "mode": mode,
+                    "dry_run": bool(payload.get("dry_run", False)),
+                    "phase": "queue",
+                    "phase_index": 0,
+                    "active_station": "api",
+                    "bubble_station": "api",
+                    "bubble_text": "Job started (202)",
+                    "headline": f"Job {payload['job_id'][:8]} started from the sequential queue.",
+                    "updated_at": now,
+                }
+            )
+            self._record_event("POST", route, 202, f"Started {mode} job in sequential queue")
+        elif ev == "suppliers_loaded":
+            sups = [dict(s) for s in payload.get("suppliers", [])]
+            count = len(sups)
+            self._live["suppliers"] = sups
+            self._live["counts"]["total_suppliers"] = count
+            self._live["counts"]["queued_suppliers"] = count
+            self._live["bubble_text"] = f"Queued {count} supplier(s)"
+            self._live["headline"] = (
+                f"Loaded {count} supplier(s) into the batch. Processing one by one."
+            )
+            source_mode = payload.get("mode", "tenderbase")
+            if source_mode == "connect":
+                self._record_event(
+                    "GET", "/api/supplier/{id}", 200, f"Loaded {count} supplier(s) for connect"
+                )
+            elif source_mode == "input":
+                self._record_event(
+                    "INPUT", "suppliers[]", 200, f"Received {count} manual supplier(s)"
+                )
+            else:
+                self._record_event(
+                    "GET",
+                    f"/api/suppliers?perPage={count}",
+                    200,
+                    f"Fetched {count} pending supplier(s) from TenderBase",
+                )
+        elif ev == "scrape_start":
+            sup_id = payload["sup_id"]
+            sup = self._set_supplier_stage(sup_id, "researching")
+            idx_label = f"#{sup['index']}" if sup else sup_id
+            total = self._live["counts"]["total_suppliers"]
+            self._recount_queued()
+            self._live.update(
+                {
+                    "phase": "research",
+                    "phase_index": 1,
+                    "active_station": "research",
+                    "bubble_station": "research",
+                    "bubble_text": f"{idx_label} Researching",
+                    "headline": f"AI Research ({idx_label} of {total}): {payload['name']}",
+                }
+            )
+            self._record_event(
+                "POST", "serper + jina", 200, f"Researching supplier {idx_label}"
+            )
+        elif ev == "scrape_done":
+            sup_id = payload["sup_id"]
+            had_error = bool(payload.get("had_error"))
+            saved_n = int(payload.get("saved_contacts", 0))
+            run_connect = bool(payload.get("run_connect"))
+            next_stage = "halted" if had_error else ("saved" if run_connect else "completed")
+            sup = self._set_supplier_stage(sup_id, next_stage)
+            idx_label = f"#{sup['index']}" if sup else sup_id
+            self._recount_queued()
+            self._live["counts"]["researched"] += 1
+            self._live["counts"]["saved"] += saved_n
+            self._live.update(
+                {
+                    "active_station": "db",
+                    "bubble_station": "db",
+                    "bubble_text": f"{idx_label} Saved ({saved_n})",
+                    "headline": (
+                        f"Supplier {idx_label} saved {saved_n} contact record(s) to TenderBase."
+                    ),
+                }
+            )
+            if saved_n > 0:
+                self._record_event(
+                    "POST",
+                    "/api/supplier/contacts",
+                    201,
+                    f"Saved {saved_n} contact record(s) for {idx_label}",
+                )
+            if not had_error:
+                code = 1 if saved_n > 0 else 2
+                self._record_event(
+                    "PUT",
+                    f"/api/supplier/{sup_id}",
+                    200,
+                    f"Marked supplier {idx_label} isProcessed={code}",
+                )
+        elif ev == "connect_template":
+            sup_id = payload["sup_id"]
+            sup = self._set_supplier_stage(sup_id, "connecting")
+            idx_label = f"#{sup['index']}" if sup else sup_id
+            self._live.update(
+                {
+                    "phase": "connect",
+                    "phase_index": 2,
+                    "active_station": "connect",
+                    "bubble_station": "connect",
+                    "bubble_text": f"{idx_label} Templates",
+                    "headline": f"Supplier Connect ({idx_label}): fetching templates (0 AI calls).",
+                }
+            )
+            self._record_event(
+                "POST", "/api/templates", 200, f"Fetched message templates for {idx_label}"
+            )
+        elif ev == "connect_email":
+            sup_id = payload["sup_id"]
+            sup = self._set_supplier_stage(sup_id, "connecting")
+            idx_label = f"#{sup['index']}" if sup else sup_id
+            status_val = str(payload.get("status", ""))
+            is_err = status_val.startswith("failed")
+            if status_val == "sent":
+                self._live["counts"]["connected"] += 1
+            self._live["bubble_text"] = f"{idx_label} Email: {status_val[:12]}"
+            self._record_event(
+                "POST",
+                "gmail",
+                500 if is_err else 200,
+                f"Email {status_val} for {idx_label}",
+                error=is_err,
+            )
+        elif ev == "connect_linkedin":
+            sup_id = payload["sup_id"]
+            status_val = str(payload.get("status", ""))
+            rate_limited = bool(payload.get("rate_limited"))
+            is_err = rate_limited or status_val.startswith("failed")
+            next_stage = "halted" if rate_limited else "completed"
+            sup = self._set_supplier_stage(sup_id, next_stage)
+            idx_label = f"#{sup['index']}" if sup else sup_id
+            if status_val == "sent":
+                self._live["counts"]["connected"] += 1
+            self._live.update(
+                {
+                    "active_station": "connect" if rate_limited else "db",
+                    "bubble_station": "connect" if rate_limited else "db",
+                    "bubble_text": "422 Halt!" if rate_limited else f"{idx_label} LinkedIn",
+                }
+            )
+            self._record_event(
+                "POST",
+                "unipile /users/invite",
+                422 if rate_limited else (500 if is_err else 200),
+                f"LinkedIn {status_val} for {idx_label}",
+                error=is_err,
+            )
+        elif ev == "connect_cooldown":
+            delay_sec = payload.get("delay_sec", 0)
+            self._live.update(
+                {
+                    "phase": "cooldown",
+                    "phase_index": 2,
+                    "active_station": "connect",
+                    "bubble_station": "connect",
+                    "bubble_text": f"Wait {delay_sec}s",
+                    "headline": f"Safety pause ({delay_sec}s) before the next LinkedIn invite.",
+                }
+            )
+            self._record_event(
+                "WAIT", "safety-jitter", 200, f"Paused {delay_sec}s between LinkedIn invites"
+            )
+        elif ev == "job_finished":
+            final_status = str(payload.get("status", "completed"))
+            halted = final_status in {"stopped_rate_limit", "failed"}
+            self._live.update(
+                {
+                    "state": final_status,
+                    "active_job_id": None,
+                    "phase": "halted" if halted else "completed",
+                    "phase_index": 3,
+                    "active_station": "connect" if halted else "db",
+                    "bubble_station": "connect" if halted else "db",
+                    "bubble_text": final_status,
+                    "headline": f"Job {payload['job_id'][:8]} finished: {final_status}.",
+                }
+            )
+            final_http = (
+                422
+                if final_status == "stopped_rate_limit"
+                else (500 if final_status == "failed" else 200)
+            )
+            self._record_event(
+                "GET",
+                f"/status/{payload['job_id'][:8]}…",
+                final_http,
+                f"Final status: {final_status}",
+                error=halted,
+            )
+
     def enqueue(self, job_id: str, req: PipelineRequest) -> None:
         """Push a validated job onto the sequential FIFO queue."""
+        self._queued_jobs.append(
+            {
+                "job_id": job_id,
+                "mode": _job_mode_label(req),
+                "supplier_limit": req.supplier_limit,
+                "queued_at": utc_now_iso(),
+            }
+        )
         self._queue.put_nowait((job_id, req))
 
     def start(self) -> None:
@@ -444,6 +859,7 @@ class PipelineWorker:
     async def _consume_loop(self) -> None:
         while True:
             job_id, req = await self._queue.get()
+            self._queued_jobs = [j for j in self._queued_jobs if j["job_id"] != job_id]
             try:
                 tb = self._tenderbase_factory(self._settings)
                 await execute_pipeline_job(
@@ -453,10 +869,12 @@ class PipelineWorker:
                     tenderbase=tb,
                     scraper_fn=self._scraper_fn,
                     supplier_connect_fn=self._supplier_connect_fn,
+                    on_progress=self._on_progress,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._on_progress({"event": "job_finished", "job_id": job_id, "status": "failed"})
                 # Keep the worker loop alive and mark pre-execution failures as failed.
                 update_run(
                     self._settings.run_logs_dir,

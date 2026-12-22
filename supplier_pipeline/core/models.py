@@ -41,6 +41,12 @@ class SupplierInput(BaseModel):
         default="",
         description="Optional known supplier website URL clue from TenderBase.",
     )
+    is_processed: int = Field(
+        default=0,
+        description=(
+            "TenderBase isProcessed flag (0=Not processed, 1=Processed with contacts, 2=Not found)."
+        ),
+    )
 
 
 class DecisionMakerContact(BaseModel):
@@ -104,12 +110,19 @@ class SupplierConnectTemplate(BaseModel):
     linkedin_message: str
 
 
+def _coerce_optional_sup_id(value: object) -> object:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
 def _validate_input_mode_targets(
     mode: str,
     suppliers: list[SupplierInput] | None,
+    sup_id: str | None = None,
 ) -> None:
-    if mode == "input" and not suppliers:
-        raise ValueError("suppliers must be non-empty when mode='input'")
+    if mode == "input" and not suppliers and not sup_id:
+        raise ValueError("suppliers or sup_id must be provided when mode='input'")
 
 
 class PipelineRequest(BaseModel):
@@ -130,7 +143,7 @@ class PipelineRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "PipelineRequest":
         # Explicit "input" mode has no TenderBase fallback, so require at least one target.
-        _validate_input_mode_targets(self.mode, self.suppliers)
+        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
         return self
 
     def resolve_mode(self) -> ResolvedMode:
@@ -152,6 +165,7 @@ class FullPipelineRequest(BaseModel):
     """Public request body for `POST /run-supplier-pipeline` (batch or direct list)."""
 
     model_config = ConfigDict(
+        populate_by_name=True,
         json_schema_extra={
             "examples": [
                 {
@@ -160,6 +174,7 @@ class FullPipelineRequest(BaseModel):
                     "supplier_limit": 10,
                     "supplier_connect_limit": 25,
                 },
+                {"sup_id": "347287"},
                 {
                     "mode": "input",
                     "suppliers": [
@@ -171,7 +186,7 @@ class FullPipelineRequest(BaseModel):
                     ],
                 },
             ]
-        }
+        },
     )
 
     mode: Literal["auto", "tenderbase", "input"] = Field(
@@ -180,6 +195,15 @@ class FullPipelineRequest(BaseModel):
             "Supplier source: 'tenderbase' pulls pending suppliers from TenderBase API; "
             "'input' uses manual 'suppliers' list; 'auto' (default) uses 'tenderbase' "
             "unless 'suppliers' is provided."
+        ),
+    )
+    sup_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sup_id", "supplierId"),
+        description=(
+            "Optional TenderBase supplierId (e.g. '347287' or 347287): fetches supplier via "
+            "GET /api/supplier/{supplierId}; scrapes only when isProcessed=0 and contacts=[], "
+            "then runs supplier connect."
         ),
     )
     suppliers: list[SupplierInput] | None = Field(
@@ -222,9 +246,16 @@ class FullPipelineRequest(BaseModel):
         ),
     )
 
+    @field_validator("sup_id", mode="before")
+    @classmethod
+    def _coerce_sup_id(cls, value: object) -> object:
+        return _coerce_optional_sup_id(value)
+
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "FullPipelineRequest":
-        _validate_input_mode_targets(self.mode, self.suppliers)
+        if self.sup_id is not None:
+            self.sup_id = self.sup_id.strip() or None
+        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
@@ -238,6 +269,7 @@ class FullPipelineRequest(BaseModel):
             run_supplier_connect=True,
             supplier_connect_limit=self.supplier_connect_limit,
             dry_run=self.dry_run,
+            sup_id=self.sup_id,
         )
 
 
@@ -245,9 +277,11 @@ class ScraperRequest(BaseModel):
     """Request body for `POST /run-scraper` (Workflow 1 discovery & save only)."""
 
     model_config = ConfigDict(
+        populate_by_name=True,
         json_schema_extra={
             "examples": [
                 {"mode": "tenderbase", "max_pages": 1, "limit": 25},
+                {"sup_id": "347287"},
                 {
                     "mode": "input",
                     "suppliers": [
@@ -259,7 +293,7 @@ class ScraperRequest(BaseModel):
                     ],
                 },
             ]
-        }
+        },
     )
 
     mode: Literal["auto", "tenderbase", "input"] = Field(
@@ -268,6 +302,14 @@ class ScraperRequest(BaseModel):
             "Supplier source: 'tenderbase' pulls pending suppliers from TenderBase API; "
             "'input' uses manual 'suppliers' list; 'auto' (default) uses 'tenderbase' "
             "unless 'suppliers' is provided."
+        ),
+    )
+    sup_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sup_id", "supplierId"),
+        description=(
+            "Optional TenderBase supplierId (e.g. '347287' or 347287): fetches supplier via "
+            "GET /api/supplier/{supplierId}; scrapes only when isProcessed=0 and contacts=[]."
         ),
     )
     suppliers: list[SupplierInput] | None = Field(
@@ -295,9 +337,16 @@ class ScraperRequest(BaseModel):
         ),
     )
 
+    @field_validator("sup_id", mode="before")
+    @classmethod
+    def _coerce_sup_id(cls, value: object) -> object:
+        return _coerce_optional_sup_id(value)
+
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "ScraperRequest":
-        _validate_input_mode_targets(self.mode, self.suppliers)
+        if self.sup_id is not None:
+            self.sup_id = self.sup_id.strip() or None
+        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
@@ -310,6 +359,7 @@ class ScraperRequest(BaseModel):
             run_scrape=True,
             run_supplier_connect=False,
             supplier_connect_limit=self.limit,
+            sup_id=self.sup_id,
         )
 
 
@@ -370,9 +420,7 @@ class SupplierConnectRequest(BaseModel):
     @field_validator("sup_id", mode="before")
     @classmethod
     def _coerce_sup_id(cls, value: object) -> object:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return str(value)
-        return value
+        return _coerce_optional_sup_id(value)
 
     @model_validator(mode="after")
     def _normalize_ids(self) -> "SupplierConnectRequest":

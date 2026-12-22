@@ -181,14 +181,19 @@ class LocalTenderBaseClient:
                 raise
 
     def _load_suppliers(self, *, only_unprocessed: bool = False) -> list[SupplierInput]:
-        query = "SELECT sup_id, name, address FROM suppliers"
+        query = "SELECT sup_id, name, address, is_processed FROM suppliers"
         if only_unprocessed:
             query += " WHERE is_processed = 0"
         query += " ORDER BY rowid ASC"
         with self._connect() as conn:
             rows = conn.execute(query).fetchall()
         return [
-            SupplierInput(sup_id=r["sup_id"], name=r["name"], address=r["address"])
+            SupplierInput(
+                sup_id=r["sup_id"],
+                name=r["name"],
+                address=r["address"],
+                is_processed=int(r["is_processed"]),
+            )
             for r in rows
         ]
 
@@ -563,6 +568,7 @@ class HttpTenderBaseClient:
             supplier_email=str(raw.get("supplierEmail") or "").strip(),
             supplier_telephone=str(raw.get("supplierTelephone") or "").strip(),
             supplier_website=_normalize_supplier_website(str(raw.get("supplierWebsite") or "")),
+            is_processed=int(raw.get("isProcessed") or 0),
         )
 
     def _require_positive_int_id(self, raw_id: str) -> int:
@@ -692,6 +698,7 @@ class HttpTenderBaseClient:
         sup = self._parse_supplier(raw_sup) or SupplierInput(
             sup_id=str(sup_int),
             name=f"Supplier {sup_int}",
+            is_processed=int(raw_sup.get("isProcessed") or 0),
         )
         raw_contacts = raw_sup.get("contacts") or []
         contacts = [

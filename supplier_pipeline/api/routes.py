@@ -31,8 +31,16 @@ _PIPELINE_EXAMPLES = {
             "supplier_connect_limit": 25,
         },
     },
+    "by_supplier_id": {
+        "summary": "Option 2: Single Supplier ID (Auto Scrape + Connect)",
+        "description": (
+            "Fetches GET /api/supplier/{supplierId}. Scrapes only if isProcessed=0 and "
+            "contacts=[], then sends supplier connect messages for pending contacts."
+        ),
+        "value": {"sup_id": "347287"},
+    },
     "manual_input": {
-        "summary": "Option 2: Manual Supplier Input (mode='input')",
+        "summary": "Option 3: Manual Supplier Input (mode='input')",
         "description": (
             "Pass 1 or more suppliers manually. In live mode, sup_id must be a positive "
             "integer TenderBase supplierId."
@@ -59,8 +67,16 @@ _SCRAPER_EXAMPLES = {
         ),
         "value": {"mode": "tenderbase", "max_pages": 1, "limit": 25},
     },
+    "by_supplier_id": {
+        "summary": "Option 2: Single Supplier ID (Scrape If Unprocessed)",
+        "description": (
+            "Fetches GET /api/supplier/{supplierId} and scrapes only if isProcessed=0 and "
+            "contacts=[]."
+        ),
+        "value": {"sup_id": "347287"},
+    },
     "manual_input": {
-        "summary": "Option 2: Manual Supplier Input (mode='input')",
+        "summary": "Option 3: Manual Supplier Input (mode='input')",
         "description": "Scrape 1 or more manual suppliers without sending supplier connect.",
         "value": {
             "mode": "input",
@@ -111,6 +127,18 @@ _SUPPLIER_CONNECT_EXAMPLES = {
 }
 
 
+def _validate_live_sup_id(cfg: Settings, sup_id: str | None) -> None:
+    if (
+        not cfg.tenderbase_use_mock
+        and sup_id is not None
+        and (not sup_id.isdigit() or int(sup_id) <= 0)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="sup_id must be a positive integer TenderBase supplierId",
+        )
+
+
 def _enqueue_job(
     cfg: Settings,
     worker: PipelineWorker,
@@ -146,6 +174,14 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
             "queue_depth": worker.queue_depth,
         }
 
+    @router.get(
+        "/live-status",
+        dependencies=[Depends(require_origin)],
+    )
+    async def live_status() -> dict[str, object]:
+        """Read-only PII-free snapshot of the currently running job, waiting queue, and steps."""
+        return worker.get_live_status()
+
     @router.post(
         "/run-supplier-pipeline",
         status_code=status.HTTP_202_ACCEPTED,
@@ -167,6 +203,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         - **Returns `202`**: Poll `GET /status/{job_id}` for progress and final status.
         """
         payload = (FullPipelineRequest() if req is None else req).to_pipeline_request()
+        _validate_live_sup_id(cfg, payload.sup_id)
         return _enqueue_job(cfg, worker, payload)
 
     @router.post(
@@ -189,6 +226,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
           or poll `GET /status/{job_id}` to inspect discovered contacts.
         """
         payload = (ScraperRequest() if req is None else req).to_pipeline_request()
+        _validate_live_sup_id(cfg, payload.sup_id)
         return _enqueue_job(cfg, worker, payload)
 
     @router.post(
@@ -274,13 +312,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                         ),
                     )
                 connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_id})
-            if connect_req.sup_id is not None and (
-                not connect_req.sup_id.isdigit() or int(connect_req.sup_id) <= 0
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="sup_id must be a positive integer TenderBase supplierId",
-                )
+            _validate_live_sup_id(cfg, connect_req.sup_id)
         return _enqueue_job(cfg, worker, connect_req.to_pipeline_request())
 
     @router.get(

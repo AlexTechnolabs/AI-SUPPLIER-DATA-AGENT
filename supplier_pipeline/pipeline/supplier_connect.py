@@ -4,7 +4,7 @@ import asyncio
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from supplier_pipeline.clients.gmail import send_email_async
 from supplier_pipeline.clients.tenderbase import TenderBaseClient
@@ -60,6 +60,7 @@ async def run_supplier_connect_for_contacts(
     email_sender: EmailSender = send_email_async,
     linkedin_sender: LinkedInSender = send_invite,
     sleep_fn: SleepFn = asyncio.sleep,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> SupplierConnectSummary:
     """Send email + LinkedIn supplier connect sequentially with idempotency, jitter, and 422."""
     max_items = settings.supplier_connect_default_limit if limit is None else limit
@@ -95,6 +96,14 @@ async def run_supplier_connect_for_contacts(
             ) as contact_span:
                 template = None
                 if need_email or need_linkedin:
+                    if on_event is not None:
+                        on_event(
+                            {
+                                "event": "connect_template",
+                                "sup_id": supplier.sup_id,
+                                "dry_run": dry_run,
+                            }
+                        )
                     with tracer.start_as_current_span("supplier_connect.template"):
                         template = await tenderbase.fetch_supplier_connect_templates(
                             supplier, contact
@@ -139,6 +148,14 @@ async def run_supplier_connect_for_contacts(
                     email_result = "skipped_missing"
                 else:
                     email_result = current.email_sent_status.lower()
+                if on_event is not None and (need_email or not clean_email):
+                    on_event(
+                        {
+                            "event": "connect_email",
+                            "sup_id": supplier.sup_id,
+                            "status": email_result,
+                        }
+                    )
 
                 # 2. LinkedIn channel (halt immediately on Unipile 422 rate limit)
                 rate_limited = False
@@ -209,6 +226,15 @@ async def run_supplier_connect_for_contacts(
                     linkedin_result = "skipped_missing"
                 else:
                     linkedin_result = current.linkedin_connect_status.lower()
+                if on_event is not None and (need_linkedin or not clean_linkedin):
+                    on_event(
+                        {
+                            "event": "connect_linkedin",
+                            "sup_id": supplier.sup_id,
+                            "status": linkedin_result,
+                            "rate_limited": rate_limited,
+                        }
+                    )
 
                 contact_span.set_attributes(
                     {
@@ -239,6 +265,14 @@ async def run_supplier_connect_for_contacts(
                     settings.supplier_connect_min_delay_sec,
                     settings.supplier_connect_max_delay_sec,
                 )
+                if on_event is not None:
+                    on_event(
+                        {
+                            "event": "connect_cooldown",
+                            "sup_id": supplier.sup_id,
+                            "delay_sec": round(delay),
+                        }
+                    )
                 await sleep_fn(delay)
 
         batch_span.set_attributes(
