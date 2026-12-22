@@ -86,7 +86,12 @@ def normalize_linkedin_url(url: str | None) -> str | None:
     """Normalize valid LinkedIn URLs and drop malformed, traversal, or non-LinkedIn URLs."""
     if not url:
         return None
-    parts = urlsplit(url.strip())
+    raw = url.strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"https://{raw.lstrip('/')}"
+    parts = urlsplit(raw)
     host = (parts.hostname or "").lower()
     if parts.scheme not in {"http", "https"}:
         return None

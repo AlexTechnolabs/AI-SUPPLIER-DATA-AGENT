@@ -10,6 +10,13 @@ from supplier_pipeline.core.config import Settings
 
 _IN_SLUG_RE = re.compile(r"^/in/([^/]+)$", re.IGNORECASE)
 _SAFE_DECODED_SLUG_RE = re.compile(r"^[\w\-]{1,100}$")
+_SKIPPABLE_422_TYPES = frozenset(
+    {
+        "errors/already_invited_recently",
+        "errors/already_invited",
+        "errors/already_connected",
+    }
+)
 
 
 class LinkedInRateLimitError(RuntimeError):
@@ -20,7 +27,12 @@ def extract_linkedin_slug(linkedin_url: str | None) -> str | None:
     """Return personal LinkedIn /in/<slug> or None for company/invalid URLs."""
     if not linkedin_url or not linkedin_url.strip():
         return None
-    parts = urlsplit(linkedin_url.strip())
+    raw = linkedin_url.strip()
+    if "://" not in raw:
+        raw = f"https://{raw.lstrip('/')}"
+    parts = urlsplit(raw)
+    if parts.scheme not in {"http", "https"}:
+        return None
     host = (parts.hostname or "").lower()
     if host != "linkedin.com" and not host.endswith(".linkedin.com"):
         return None
@@ -41,7 +53,7 @@ async def send_invite(
     settings: Settings,
     *,
     http_client: httpx.AsyncClient | None = None,
-) -> Literal["sent", "skipped_company", "skipped_missing"]:
+) -> Literal["sent", "skipped_company", "skipped_missing", "skipped_already_invited"]:
     """Lookup Unipile provider_id for /in/<slug> and send a <=300-char connection invite."""
     if not linkedin_url or not linkedin_url.strip():
         return "skipped_missing"
@@ -86,6 +98,13 @@ async def send_invite(
             headers=headers,
         )
         if invite.status_code == 422:
+            err_type = ""
+            try:
+                err_type = str(invite.json().get("type") or "").strip().lower()
+            except (ValueError, AttributeError):
+                err_type = ""
+            if err_type in _SKIPPABLE_422_TYPES:
+                return "skipped_already_invited"
             raise LinkedInRateLimitError(f"Unipile invite rate-limited (422): {invite.text}")
         invite.raise_for_status()
         return "sent"

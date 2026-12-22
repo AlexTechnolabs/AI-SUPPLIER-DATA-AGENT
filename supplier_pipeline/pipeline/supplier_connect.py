@@ -22,7 +22,7 @@ _DONE_STATUSES = {"Sent", "Skipped"}
 EmailSender = Callable[[str, str, str, Settings], Awaitable[None]]
 LinkedInSender = Callable[
     [str | None, str, Settings],
-    Awaitable[Literal["sent", "skipped_company", "skipped_missing"]],
+    Awaitable[Literal["sent", "skipped_company", "skipped_missing", "skipped_already_invited"]],
 ]
 SleepFn = Callable[[float], Awaitable[None]]
 
