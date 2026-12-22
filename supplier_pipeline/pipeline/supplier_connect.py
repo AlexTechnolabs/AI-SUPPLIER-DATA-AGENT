@@ -1,4 +1,4 @@
-"""Workflow 2: Pure-Python 1-to-many contact outreach loop (0 LLM calls)."""
+"""Workflow 2: Pure-Python 1-to-many supplier connect loop (0 LLM calls)."""
 
 import asyncio
 import random
@@ -28,8 +28,8 @@ SleepFn = Callable[[float], Awaitable[None]]
 
 
 @dataclass
-class OutreachSummary:
-    """Aggregated counts and per-contact results for one outreach batch."""
+class SupplierConnectSummary:
+    """Aggregated counts and per-contact results for one supplier connect batch."""
 
     emails_sent: int = 0
     linkedin_sent: int = 0
@@ -50,7 +50,7 @@ def _has_pending_personal_linkedin(contact: ContactRecord) -> bool:
     )
 
 
-async def run_outreach_for_contacts(
+async def run_supplier_connect_for_contacts(
     items: list[tuple[SupplierInput, ContactRecord]],
     tenderbase: TenderBaseClient,
     settings: Settings,
@@ -60,16 +60,19 @@ async def run_outreach_for_contacts(
     email_sender: EmailSender = send_email_async,
     linkedin_sender: LinkedInSender = send_invite,
     sleep_fn: SleepFn = asyncio.sleep,
-) -> OutreachSummary:
-    """Send email + LinkedIn outreach sequentially with idempotency, jitter, and 422 halt."""
-    max_items = settings.outreach_default_limit if limit is None else limit
+) -> SupplierConnectSummary:
+    """Send email + LinkedIn supplier connect sequentially with idempotency, jitter, and 422."""
+    max_items = settings.supplier_connect_default_limit if limit is None else limit
     batch = items[:max_items]
-    summary = OutreachSummary()
-    tracer = get_tracer("supplier_pipeline.outreach")
+    summary = SupplierConnectSummary()
+    tracer = get_tracer("supplier_pipeline.supplier_connect")
 
     with tracer.start_as_current_span(
-        "outreach.batch",
-        attributes={"outreach.batch_size": len(batch), "outreach.dry_run": dry_run},
+        "supplier_connect.batch",
+        attributes={
+            "supplier_connect.batch_size": len(batch),
+            "supplier_connect.dry_run": dry_run,
+        },
     ) as batch_span:
         for idx, (supplier, contact) in enumerate(batch):
             if (
@@ -84,7 +87,7 @@ async def run_outreach_for_contacts(
             need_linkedin = bool(clean_linkedin) and contact.linkedin_connect_status != "Sent"
 
             with tracer.start_as_current_span(
-                "outreach.contact",
+                "supplier_connect.contact",
                 attributes={
                     "supplier.sup_id": supplier.sup_id,
                     "contact.name": contact.contact_person_name,
@@ -92,8 +95,10 @@ async def run_outreach_for_contacts(
             ) as contact_span:
                 template = None
                 if need_email or need_linkedin:
-                    with tracer.start_as_current_span("outreach.template"):
-                        template = await tenderbase.fetch_outreach_templates(supplier, contact)
+                    with tracer.start_as_current_span("supplier_connect.template"):
+                        template = await tenderbase.fetch_supplier_connect_templates(
+                            supplier, contact
+                        )
                 current = contact
                 sent_linkedin_now = False
 
@@ -103,7 +108,7 @@ async def run_outreach_for_contacts(
                     if dry_run:
                         email_result = "dry_run"
                     else:
-                        with tracer.start_as_current_span("outreach.gmail") as gmail_span:
+                        with tracer.start_as_current_span("supplier_connect.gmail") as gmail_span:
                             try:
                                 await email_sender(
                                     clean_email,
@@ -124,7 +129,7 @@ async def run_outreach_for_contacts(
                                 summary.failed_count += 1
                                 summary.last_error = str(exc)
                                 email_result = f"failed: {exc}"
-                            gmail_span.set_attribute("outreach.status", email_result)
+                            gmail_span.set_attribute("supplier_connect.status", email_result)
                 elif not clean_email and current.email_sent_status == "Pending":
                     if not dry_run:
                         current = await tenderbase.upsert_supplier_contact(
@@ -146,7 +151,9 @@ async def run_outreach_for_contacts(
                             else "dry_run"
                         )
                     else:
-                        with tracer.start_as_current_span("outreach.unipile") as unipile_span:
+                        with tracer.start_as_current_span(
+                            "supplier_connect.unipile"
+                        ) as unipile_span:
                             try:
                                 li_status = await linkedin_sender(
                                     clean_linkedin,
@@ -192,7 +199,7 @@ async def run_outreach_for_contacts(
                                 summary.failed_count += 1
                                 summary.last_error = str(exc)
                                 linkedin_result = f"failed: {exc}"
-                            unipile_span.set_attribute("outreach.status", linkedin_result)
+                            unipile_span.set_attribute("supplier_connect.status", linkedin_result)
                 elif not clean_linkedin and current.linkedin_connect_status == "Pending":
                     if not dry_run:
                         current = await tenderbase.upsert_supplier_contact(
@@ -205,8 +212,8 @@ async def run_outreach_for_contacts(
 
                 contact_span.set_attributes(
                     {
-                        "outreach.email_status": email_result,
-                        "outreach.linkedin_status": linkedin_result,
+                        "supplier_connect.email_status": email_result,
+                        "supplier_connect.linkedin_status": linkedin_result,
                     }
                 )
                 summary.results.append(
@@ -229,18 +236,19 @@ async def run_outreach_for_contacts(
             )
             if not dry_run and sent_linkedin_now and has_more_linkedin:
                 delay = random.uniform(
-                    settings.outreach_min_delay_sec,
-                    settings.outreach_max_delay_sec,
+                    settings.supplier_connect_min_delay_sec,
+                    settings.supplier_connect_max_delay_sec,
                 )
                 await sleep_fn(delay)
 
         batch_span.set_attributes(
             {
-                "outreach.emails_sent": summary.emails_sent,
-                "outreach.linkedin_sent": summary.linkedin_sent,
-                "outreach.skipped_count": summary.skipped_count,
-                "outreach.failed_count": summary.failed_count,
-                "outreach.stopped_rate_limit": summary.stopped_rate_limit,
+                "supplier_connect.emails_sent": summary.emails_sent,
+                "supplier_connect.linkedin_sent": summary.linkedin_sent,
+                "supplier_connect.skipped_count": summary.skipped_count,
+                "supplier_connect.failed_count": summary.failed_count,
+                "supplier_connect.stopped_rate_limit": summary.stopped_rate_limit,
             }
         )
     return summary
+

@@ -120,6 +120,30 @@ def append_supplier_trace(
     return updated
 
 
+def find_sup_id_by_contact_id(logs_dir: Path, contact_id: int) -> str | None:
+    """Resolve supplier sup_id for a TenderBase contact_id from local run logs (newest first)."""
+    if not logs_dir.exists():
+        return None
+    candidates = sorted(
+        (p for p in logs_dir.glob("*.json") if _JOB_ID_RE.fullmatch(p.stem)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for trace in data.get("supplier_traces") or []:
+            trace_sup_id = str(trace.get("sup_id") or "").strip()
+            for contact in trace.get("contacts") or []:
+                if contact.get("contact_id") == contact_id:
+                    resolved = str(contact.get("sup_id") or trace_sup_id).strip()
+                    if resolved:
+                        return resolved
+    return None
+
+
 def append_agent_trace(
     logs_dir: Path,
     job_id: str,

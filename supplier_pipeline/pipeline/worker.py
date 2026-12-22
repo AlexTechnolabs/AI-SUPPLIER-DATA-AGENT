@@ -25,17 +25,21 @@ from supplier_pipeline.core.observability import get_tracer
 from supplier_pipeline.core.run_logger import (
     append_agent_trace,
     append_supplier_trace,
+    find_sup_id_by_contact_id,
     get_run,
     update_run,
     utc_now_iso,
 )
-from supplier_pipeline.pipeline.outreach import OutreachSummary, run_outreach_for_contacts
+from supplier_pipeline.pipeline.supplier_connect import (
+    SupplierConnectSummary,
+    run_supplier_connect_for_contacts,
+)
 
 ScraperFn = Callable[
     [SupplierInput, Settings],
     Awaitable[tuple[list[DecisionMakerContact], SupplierRunTrace]],
 ]
-OutreachFn = Callable[..., Awaitable[OutreachSummary]]
+SupplierConnectFn = Callable[..., Awaitable[SupplierConnectSummary]]
 TenderBaseFactory = Callable[[Settings], TenderBaseClient]
 
 
@@ -51,7 +55,9 @@ async def _collect_suppliers(
         ]
         return normalized, 0
 
-    target_limit = req.supplier_limit if req.supplier_limit is not None else req.outreach_limit
+    target_limit = (
+        req.supplier_limit if req.supplier_limit is not None else req.supplier_connect_limit
+    )
     collected: list[SupplierInput] = []
     pages_fetched = 0
     for page in range(1, req.max_pages + 1):
@@ -70,7 +76,7 @@ async def _collect_suppliers(
     return collected[:target_limit], pages_fetched
 
 
-async def _collect_outreach_items(
+async def _collect_supplier_connect_items(
     req: PipelineRequest,
     tenderbase: TenderBaseClient,
     settings: Settings,
@@ -85,21 +91,51 @@ async def _collect_outreach_items(
             for contact in trace.contacts:
                 if req.sup_id and trace.sup_id != req.sup_id and contact.sup_id != req.sup_id:
                     continue
+                if req.contact_id is not None and contact.contact_id != req.contact_id:
+                    continue
                 items.append((sup, contact))
         return items
 
-    if isinstance(tenderbase, LocalTenderBaseClient):
-        items = tenderbase.list_pending_outreach_contacts()
-        if req.sup_id:
-            items = [
+    if req.sup_id:
+        sup, contacts = await tenderbase.fetch_supplier_with_contacts(req.sup_id)
+        if req.contact_id is not None:
+            contacts = [c for c in contacts if c.contact_id == req.contact_id]
+            if not contacts:
+                raise ValueError(
+                    f"contact_id {req.contact_id} not found on supplier {req.sup_id}"
+                )
+        return [(sup, c) for c in contacts]
+
+    if req.contact_id is not None:
+        resolved_sup = find_sup_id_by_contact_id(settings.run_logs_dir, req.contact_id)
+        if resolved_sup:
+            sup, contacts = await tenderbase.fetch_supplier_with_contacts(resolved_sup)
+            matched = [c for c in contacts if c.contact_id == req.contact_id]
+            if not matched:
+                raise ValueError(
+                    f"contact_id {req.contact_id} not found on supplier {resolved_sup}"
+                )
+            return [(sup, c) for c in matched]
+        if isinstance(tenderbase, LocalTenderBaseClient):
+            matched_local = [
                 (sup, c)
-                for sup, c in items
-                if sup.sup_id == req.sup_id or c.sup_id == req.sup_id
+                for sup, c in tenderbase.list_pending_supplier_connect_contacts()
+                if c.contact_id == req.contact_id
             ]
-        return items
+            if not matched_local:
+                raise ValueError(f"contact_id {req.contact_id} not found")
+            return matched_local
+        raise ValueError(
+            f"contact_id {req.contact_id} not found in local scrape logs; "
+            "pass sup_id alongside contact_id"
+        )
+
+    if isinstance(tenderbase, LocalTenderBaseClient):
+        return tenderbase.list_pending_supplier_connect_contacts()
 
     raise ValueError(
-        "job_id is required for outreach-only mode with live TenderBase API"
+        "sup_id, contact_id, or job_id is required for supplier-connect-only mode "
+        "with live TenderBase API"
     )
 
 
@@ -117,7 +153,7 @@ def _sync_source_run_contacts(
     source_job_id: str,
     updated_contacts: list[ContactRecord],
 ) -> None:
-    """Persist outreach Sent/Skipped/Failed statuses back onto the source run log."""
+    """Persist supplier connect Sent/Skipped/Failed statuses back onto the source run log."""
     source_run = get_run(run_logs_dir, source_job_id)
     if source_run is None or not updated_contacts:
         return
@@ -142,12 +178,14 @@ async def execute_pipeline_job(
     *,
     tenderbase: TenderBaseClient | None = None,
     scraper_fn: ScraperFn | None = None,
-    outreach_fn: OutreachFn | None = None,
+    supplier_connect_fn: SupplierConnectFn | None = None,
 ) -> JobStatusResponse:
-    """Execute Workflow 1 (scrape + save) and/or Workflow 2 (outreach) for one queued job."""
+    """Execute Workflow 1 (scrape + save) and/or Workflow 2 (supplier connect) for one job."""
     tb = create_tenderbase_client(settings) if tenderbase is None else tenderbase
     scrape = scrape_supplier_decision_makers if scraper_fn is None else scraper_fn
-    outreach = run_outreach_for_contacts if outreach_fn is None else outreach_fn
+    supplier_connect = (
+        run_supplier_connect_for_contacts if supplier_connect_fn is None else supplier_connect_fn
+    )
     effective_dry_run = settings.dry_run if req.dry_run is None else req.dry_run
 
     update_run(
@@ -164,12 +202,12 @@ async def execute_pipeline_job(
             "job.id": job_id,
             "pipeline.mode": req.resolve_mode(),
             "pipeline.run_scrape": req.run_scrape,
-            "pipeline.run_outreach": req.run_outreach,
+            "pipeline.run_supplier_connect": req.run_supplier_connect,
             "pipeline.dry_run": effective_dry_run,
         },
     ) as job_span:
         try:
-            outreach_items: list[tuple[SupplierInput, ContactRecord]] = []
+            connect_items: list[tuple[SupplierInput, ContactRecord]] = []
             pages_fetched = 0
             suppliers_scraped = 0
             contacts_saved = 0
@@ -218,8 +256,8 @@ async def execute_pipeline_job(
                             )
                             contacts_saved += 1
                             saved_for_supplier.append(saved)
-                            # Keep stored ContactRecord so outreach sees prior statuses.
-                            outreach_items.append((supplier, saved))
+                            # Keep stored ContactRecord so supplier connect sees prior statuses.
+                            connect_items.append((supplier, saved))
 
                         if trace.error is None and (
                             isinstance(tb, LocalTenderBaseClient)
@@ -253,16 +291,16 @@ async def execute_pipeline_job(
                         suppliers_scraped=suppliers_scraped,
                         contacts_saved=contacts_saved,
                     )
-            elif req.run_outreach:
-                outreach_items = await _collect_outreach_items(req, tb, settings)
+            elif req.run_supplier_connect:
+                connect_items = await _collect_supplier_connect_items(req, tb, settings)
 
-            if req.run_outreach and outreach_items:
-                summary = await outreach(
-                    outreach_items,
+            if req.run_supplier_connect and connect_items:
+                summary = await supplier_connect(
+                    connect_items,
                     tb,
                     settings,
                     dry_run=effective_dry_run,
-                    limit=req.outreach_limit,
+                    limit=req.supplier_connect_limit,
                 )
                 if req.source_job_id and not effective_dry_run and summary.updated_contacts:
                     _sync_source_run_contacts(
@@ -280,8 +318,8 @@ async def execute_pipeline_job(
                     updated_traces = [
                         trace.model_copy(
                             update={
-                                "outreach_results": by_sup.get(
-                                    trace.sup_id, trace.outreach_results
+                                "supplier_connect_results": by_sup.get(
+                                    trace.sup_id, trace.supplier_connect_results
                                 )
                             }
                         )
@@ -290,7 +328,7 @@ async def execute_pipeline_job(
                 else:
                     sup_names: dict[str, str] = {}
                     sup_contacts: dict[str, list[ContactRecord]] = defaultdict(list)
-                    for sup, contact in outreach_items:
+                    for sup, contact in connect_items:
                         sup_names.setdefault(sup.sup_id, sup.name)
                         sup_contacts[sup.sup_id].append(contact)
                     updated_traces = [
@@ -299,7 +337,7 @@ async def execute_pipeline_job(
                             supplier_name=sup_names[sup_id],
                             contacts_kept=len(contacts_list),
                             contacts=contacts_list,
-                            outreach_results=by_sup.get(sup_id, []),
+                            supplier_connect_results=by_sup.get(sup_id, []),
                         )
                         for sup_id, contacts_list in sup_contacts.items()
                     ]
@@ -367,14 +405,14 @@ class PipelineWorker:
         *,
         tenderbase_factory: TenderBaseFactory | None = None,
         scraper_fn: ScraperFn | None = None,
-        outreach_fn: OutreachFn | None = None,
+        supplier_connect_fn: SupplierConnectFn | None = None,
     ) -> None:
         self._settings = settings
         self._tenderbase_factory = (
             create_tenderbase_client if tenderbase_factory is None else tenderbase_factory
         )
         self._scraper_fn = scraper_fn
-        self._outreach_fn = outreach_fn
+        self._supplier_connect_fn = supplier_connect_fn
         self._queue: asyncio.Queue[tuple[str, PipelineRequest]] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
 
@@ -410,7 +448,7 @@ class PipelineWorker:
                     self._settings,
                     tenderbase=tb,
                     scraper_fn=self._scraper_fn,
-                    outreach_fn=self._outreach_fn,
+                    supplier_connect_fn=self._supplier_connect_fn,
                 )
             except asyncio.CancelledError:
                 raise

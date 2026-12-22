@@ -15,20 +15,20 @@ import httpx
 from supplier_pipeline.core.config import Settings
 from supplier_pipeline.core.models import (
     ContactRecord,
-    OutreachStatus,
-    OutreachTemplate,
+    SupplierConnectStatus,
+    SupplierConnectTemplate,
     SupplierInput,
 )
 from supplier_pipeline.core.run_logger import utc_now_iso
 
 _DONE_STATUSES = {"Sent", "Skipped"}
-_STATUS_TO_CODE: dict[OutreachStatus, int] = {
+_STATUS_TO_CODE: dict[SupplierConnectStatus, int] = {
     "Pending": 0,
     "Sent": 1,
     "Skipped": 2,
     "Failed": 3,
 }
-_CODE_TO_STATUS: dict[int, OutreachStatus] = {
+_CODE_TO_STATUS: dict[int, SupplierConnectStatus] = {
     0: "Pending",
     1: "Sent",
     2: "Skipped",
@@ -55,16 +55,22 @@ class TenderBaseClient(Protocol):
     async def fetch_pending_suppliers(
         self, page: int, page_size: int
     ) -> tuple[list[SupplierInput], bool]:
-        """Return a page of suppliers awaiting contact discovery/outreach and has_more flag."""
+        """Return a page of suppliers awaiting contact discovery/supplier connect and has_more."""
+        ...
+
+    async def fetch_supplier_with_contacts(
+        self, sup_id: str
+    ) -> tuple[SupplierInput, list[ContactRecord]]:
+        """Return one supplier and all saved contacts for that supplier."""
         ...
 
     async def upsert_supplier_contact(self, contact: ContactRecord) -> ContactRecord:
         """Create or update one 1-to-many contact row for a supplier and return stored state."""
         ...
 
-    async def fetch_outreach_templates(
+    async def fetch_supplier_connect_templates(
         self, supplier: SupplierInput, contact: ContactRecord
-    ) -> OutreachTemplate:
+    ) -> SupplierConnectTemplate:
         """Return personalized email and LinkedIn copy for the supplier/contact pair."""
         ...
 
@@ -77,6 +83,7 @@ class TenderBaseClient(Protocol):
 
 def _row_to_contact(row: sqlite3.Row) -> ContactRecord:
     return ContactRecord(
+        contact_id=int(row["id"]),
         sup_id=row["supID"],
         contact_person_name=row["contact_person_name"],
         designation=row["designation"],
@@ -92,7 +99,7 @@ def _row_to_contact(row: sqlite3.Row) -> ContactRecord:
 
 # shortcut: temporary SQLite store for local testing only; delete once live TenderBase APIs arrive
 class LocalTenderBaseClient:
-    """Temporary SQLite-backed store in data_dir for inspecting scraper & outreach runs."""
+    """Temporary SQLite-backed store in data_dir for inspecting scraper & supplier connect runs."""
 
     def __init__(
         self,
@@ -213,7 +220,7 @@ class LocalTenderBaseClient:
         pending: list[SupplierInput] = []
         for sup in suppliers:
             rows = contacts_by_sup.get(sup.sup_id, [])
-            # Exclude suppliers only once every saved contact finished both outreach channels.
+            # Exclude suppliers only once every saved contact finished both connect channels.
             all_done = bool(rows) and all(
                 r.email_sent_status in _DONE_STATUSES
                 and r.linkedin_connect_status in _DONE_STATUSES
@@ -226,8 +233,10 @@ class LocalTenderBaseClient:
         end = start + page_size
         return pending[start:end], end < len(pending)
 
-    def list_pending_outreach_contacts(self) -> list[tuple[SupplierInput, ContactRecord]]:
-        """Return saved contacts still awaiting email or LinkedIn outreach."""
+    def list_pending_supplier_connect_contacts(
+        self,
+    ) -> list[tuple[SupplierInput, ContactRecord]]:
+        """Return saved contacts still awaiting email or LinkedIn supplier connect."""
         suppliers_by_id = {sup.sup_id: sup for sup in self._load_suppliers()}
         pending: list[tuple[SupplierInput, ContactRecord]] = []
         for row in self._load_contacts():
@@ -242,6 +251,16 @@ class LocalTenderBaseClient:
             )
             pending.append((sup, row))
         return pending
+
+    async def fetch_supplier_with_contacts(
+        self, sup_id: str
+    ) -> tuple[SupplierInput, list[ContactRecord]]:
+        suppliers_by_id = {sup.sup_id: sup for sup in self._load_suppliers()}
+        contacts = [c for c in self._load_contacts() if c.sup_id == sup_id]
+        if sup_id not in suppliers_by_id and not contacts:
+            raise KeyError(f"Supplier not found: {sup_id}")
+        sup = suppliers_by_id.get(sup_id, SupplierInput(sup_id=sup_id, name=sup_id))
+        return sup, contacts
 
     async def upsert_supplier_contact(self, contact: ContactRecord) -> ContactRecord:
         email_key = (contact.email or "").strip().lower()
@@ -278,6 +297,7 @@ class LocalTenderBaseClient:
 
                 if existing is not None:
                     merged = ContactRecord(
+                        contact_id=int(existing["id"]),
                         sup_id=contact.sup_id,
                         contact_person_name=contact.contact_person_name,
                         designation=contact.designation or existing["designation"],
@@ -353,7 +373,7 @@ class LocalTenderBaseClient:
                         "updated_date": now,
                     }
                 )
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO supplier_contacts (
                         supID, contact_person_name, designation, email, linkedin, phone_no,
@@ -373,6 +393,8 @@ class LocalTenderBaseClient:
                         created.updated_date,
                     ),
                 )
+                if cursor.lastrowid is not None:
+                    return created.model_copy(update={"contact_id": int(cursor.lastrowid)})
                 return created
         except sqlite3.OperationalError:
             # Local SQLite is visualization-only; never fail pipeline runs if locked externally.
@@ -383,9 +405,9 @@ class LocalTenderBaseClient:
                 }
             )
 
-    async def fetch_outreach_templates(
+    async def fetch_supplier_connect_templates(
         self, supplier: SupplierInput, contact: ContactRecord
-    ) -> OutreachTemplate:
+    ) -> SupplierConnectTemplate:
         raw_name = contact.contact_person_name.strip()
         recipient_name = (
             raw_name if raw_name and raw_name.lower() != "not found" else supplier.name
@@ -401,7 +423,7 @@ class LocalTenderBaseClient:
         )
         if self._templates_path.exists():
             raw = json.loads(self._templates_path.read_text(encoding="utf-8"))
-            return OutreachTemplate(
+            return SupplierConnectTemplate(
                 email_subject=(
                     str(raw["email_subject"])
                     .replace("[name]", recipient_name)
@@ -419,7 +441,7 @@ class LocalTenderBaseClient:
                 ),
             )
 
-        return OutreachTemplate(
+        return SupplierConnectTemplate(
             email_subject="Simplify Your Public Sector Tendering with Tenderbase",
             email_body=(
                 f"<p>Dear {recipient_name},</p>\n\n"
@@ -624,13 +646,13 @@ class HttpTenderBaseClient:
             updated_date=raw.get("updatedAt") or fallback_contact.updated_date,
         )
 
-    def _parse_template(self, payload: Any) -> OutreachTemplate:
+    def _parse_template(self, payload: Any) -> SupplierConnectTemplate:
         data = (
             payload["data"]
             if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
             else payload
         )
-        return OutreachTemplate(
+        return SupplierConnectTemplate(
             email_subject=str(data["email"]["subject"]),
             email_body=str(data["email"]["body"]),
             linkedin_message=str(data["linkedIn"]["message"]),
@@ -653,6 +675,40 @@ class HttpTenderBaseClient:
         )
         return parsed, has_more
 
+    async def fetch_supplier_with_contacts(
+        self, sup_id: str
+    ) -> tuple[SupplierInput, list[ContactRecord]]:
+        sup_int = self._require_positive_int_id(sup_id)
+        resp = await self._request_with_retry(
+            "GET",
+            f"{self._supplier_update_path.rstrip('/')}/{sup_int}",
+        )
+        payload = resp.json()
+        raw_sup = (
+            payload["data"]
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            else payload
+        )
+        sup = self._parse_supplier(raw_sup) or SupplierInput(
+            sup_id=str(sup_int),
+            name=f"Supplier {sup_int}",
+        )
+        raw_contacts = raw_sup.get("contacts") or []
+        contacts = [
+            self._parse_contact(
+                item,
+                ContactRecord(
+                    sup_id=sup.sup_id,
+                    contact_person_name=str(
+                        item.get("personName") or item.get("contactPerson") or sup.name
+                    ),
+                ),
+            )
+            for item in raw_contacts
+            if isinstance(item, dict)
+        ]
+        return sup, contacts
+
     async def upsert_supplier_contact(self, contact: ContactRecord) -> ContactRecord:
         if contact.contact_id is None:
             resp = await self._request_with_retry(
@@ -668,9 +724,9 @@ class HttpTenderBaseClient:
             )
         return self._parse_contact(resp.json(), contact)
 
-    async def fetch_outreach_templates(
+    async def fetch_supplier_connect_templates(
         self, supplier: SupplierInput, contact: ContactRecord
-    ) -> OutreachTemplate:
+    ) -> SupplierConnectTemplate:
         raw_name = (contact.contact_person_name or "").strip()
         contact_name = (
             raw_name if raw_name and raw_name.lower() != "not found" else supplier.name.strip()

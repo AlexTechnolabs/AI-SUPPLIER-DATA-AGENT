@@ -1,4 +1,4 @@
-"""HTTP routes for health, pipeline, scraper-only, outreach-only, and status polling."""
+"""HTTP routes for health, pipeline, scraper-only, supplier-connect-only, and status polling."""
 
 from typing import Annotated
 
@@ -10,11 +10,11 @@ from supplier_pipeline.core.models import (
     FullPipelineRequest,
     JobAcceptedResponse,
     JobStatusResponse,
-    OutreachRequest,
     PipelineRequest,
     ScraperRequest,
+    SupplierConnectRequest,
 )
-from supplier_pipeline.core.run_logger import create_run, get_run
+from supplier_pipeline.core.run_logger import create_run, find_sup_id_by_contact_id, get_run
 from supplier_pipeline.pipeline.worker import PipelineWorker
 
 _PIPELINE_EXAMPLES = {
@@ -22,13 +22,13 @@ _PIPELINE_EXAMPLES = {
         "summary": "Option 1: TenderBase Batch Mode (Default)",
         "description": (
             "Pulls pending unprocessed suppliers directly from TenderBase API, "
-            "saves contacts, and sends outreach."
+            "saves contacts, and sends supplier connect messages."
         ),
         "value": {
             "mode": "tenderbase",
             "max_pages": 1,
             "supplier_limit": 10,
-            "outreach_limit": 25,
+            "supplier_connect_limit": 25,
         },
     },
     "manual_input": {
@@ -55,13 +55,13 @@ _SCRAPER_EXAMPLES = {
         "summary": "Option 1: TenderBase Batch Mode (Default)",
         "description": (
             "Pulls pending suppliers from TenderBase API and saves discovered contacts "
-            "(no outreach sent)."
+            "(no supplier connect messages sent)."
         ),
         "value": {"mode": "tenderbase", "max_pages": 1, "limit": 25},
     },
     "manual_input": {
         "summary": "Option 2: Manual Supplier Input (mode='input')",
-        "description": "Scrape 1 or more manual suppliers without sending outreach.",
+        "description": "Scrape 1 or more manual suppliers without sending supplier connect.",
         "value": {
             "mode": "input",
             "suppliers": [
@@ -75,21 +75,38 @@ _SCRAPER_EXAMPLES = {
     },
 }
 
-_OUTREACH_EXAMPLES = {
-    "full_scrape_job": {
-        "summary": "Option 1: All Contacts in Scrape Job",
+_SUPPLIER_CONNECT_EXAMPLES = {
+    "by_supplier_id": {
+        "summary": "Option 1: By Supplier ID (Live TenderBase GET)",
+        "description": (
+            "Fetches all live contacts via GET /api/supplier/{supplierId} and sends "
+            "supplier connect messages sequentially (no job_id needed)."
+        ),
+        "value": {"sup_id": "347287"},
+    },
+    "by_supplier_and_contact_id": {
+        "summary": "Option 2: By Supplier ID + Contact ID",
+        "description": (
+            "Fetches GET /api/supplier/{supplierId} and sends supplier connect only to the "
+            "matching contactId."
+        ),
+        "value": {"sup_id": "347287", "contact_id": 42},
+    },
+    "by_contact_id_only": {
+        "summary": "Option 3: By Contact ID Only",
+        "description": (
+            "Resolves sup_id from local scrape logs for contact_id, then fetches live contact "
+            "data via GET /api/supplier/{sup_id}."
+        ),
+        "value": {"contact_id": 42},
+    },
+    "by_scrape_job_id": {
+        "summary": "Option 4: By Scrape Job ID (Local / Job-Scoped)",
         "description": (
             "Sends email + LinkedIn sequentially for all pending contacts in the given "
             "scrape job_id."
         ),
-        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "outreach_limit": 25},
-    },
-    "single_supplier_filter": {
-        "summary": "Option 2: Single Supplier Filter (job_id + sup_id)",
-        "description": (
-            "Sends outreach only to contacts belonging to sup_id inside that scrape job_id."
-        ),
-        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "sup_id": "347287"},
+        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "supplier_connect_limit": 25},
     },
 }
 
@@ -141,7 +158,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
             Body(openapi_examples=_PIPELINE_EXAMPLES),
         ] = None,
     ) -> JobAcceptedResponse:
-        """Queue Workflow 1 (scrape & save) followed by Workflow 2 (email + LinkedIn outreach).
+        """Queue Workflow 1 (scrape & save) followed by Workflow 2 (supplier connect).
 
         - **Two modes**: `tenderbase` (default / `auto` / `{}`) fetches pending suppliers from
           TenderBase; `input` runs on the manual `suppliers` array you provide.
@@ -164,39 +181,40 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
             Body(openapi_examples=_SCRAPER_EXAMPLES),
         ] = None,
     ) -> JobAcceptedResponse:
-        """Queue Workflow 1 only (discover decision-makers & save to TenderBase, no outreach).
+        """Queue Workflow 1 only (discover decision-makers & save to TenderBase, no connect).
 
         - **Two modes**: `tenderbase` (default / `auto` / `{}`) fetches pending suppliers from
           TenderBase; `input` scrapes the manual `suppliers` array you provide.
-        - **Returns `202`**: Pass the returned `job_id` later to `POST /run-outreach` or poll
-          `GET /status/{job_id}` to inspect discovered contacts.
+        - **Returns `202`**: Pass `sup_id` (or `job_id`) later to `POST /run-supplier-connect`
+          or poll `GET /status/{job_id}` to inspect discovered contacts.
         """
         payload = (ScraperRequest() if req is None else req).to_pipeline_request()
         return _enqueue_job(cfg, worker, payload)
 
     @router.post(
-        "/run-outreach",
+        "/run-supplier-connect",
         status_code=status.HTTP_202_ACCEPTED,
         response_model=JobAcceptedResponse,
         dependencies=[Depends(require_origin)],
     )
-    async def run_outreach_only(
+    async def run_supplier_connect_only(
         req: Annotated[
-            OutreachRequest | None,
-            Body(openapi_examples=_OUTREACH_EXAMPLES),
+            SupplierConnectRequest | None,
+            Body(openapi_examples=_SUPPLIER_CONNECT_EXAMPLES),
         ] = None,
     ) -> JobAcceptedResponse:
-        """Queue Workflow 2 only (send email & LinkedIn invites for a prior `/run-scraper` job).
+        """Queue Workflow 2 only (email & LinkedIn connect by `sup_id`, `contact_id`, or `job_id`).
 
-        - **Required in live mode**: `job_id` from a previous `/run-scraper` run.
-        - **Optional filter**: `sup_id` restricts outreach to one supplier inside `job_id`.
+        - **Live TenderBase**: pass `sup_id` (all contacts), `sup_id` + `contact_id` (one
+          contact), or `contact_id` alone (resolved from local scrape logs when available).
+        - **Optional `job_id`**: supported for local testing or job-scoped supplier connect.
         - **Default `dry_run`**: `false` (inherits `.env DRY_RUN`). Set `dry_run: true` to simulate
           without sending real messages.
         """
-        outreach_req = OutreachRequest() if req is None else req
-        if outreach_req.job_id is not None:
+        connect_req = SupplierConnectRequest() if req is None else req
+        if connect_req.job_id is not None:
             try:
-                source_run = get_run(cfg.run_logs_dir, outreach_req.job_id)
+                source_run = get_run(cfg.run_logs_dir, connect_req.job_id)
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -207,20 +225,63 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Source scrape job not found",
                 )
-            if outreach_req.sup_id is not None:
+            if connect_req.sup_id is not None:
                 has_sup = any(
-                    trace.sup_id == outreach_req.sup_id
-                    or any(c.sup_id == outreach_req.sup_id for c in trace.contacts)
+                    trace.sup_id == connect_req.sup_id
+                    or any(c.sup_id == connect_req.sup_id for c in trace.contacts)
                     for trace in source_run.supplier_traces
                 )
                 if not has_sup:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=(
-                            f"sup_id '{outreach_req.sup_id}' not found in job {outreach_req.job_id}"
+                            f"sup_id '{connect_req.sup_id}' not found in job {connect_req.job_id}"
                         ),
                     )
-        return _enqueue_job(cfg, worker, outreach_req.to_pipeline_request())
+            if connect_req.contact_id is not None:
+                has_contact = any(
+                    c.contact_id == connect_req.contact_id
+                    for trace in source_run.supplier_traces
+                    for c in trace.contacts
+                    if connect_req.sup_id is None
+                    or trace.sup_id == connect_req.sup_id
+                    or c.sup_id == connect_req.sup_id
+                )
+                if not has_contact:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=(
+                            f"contact_id {connect_req.contact_id} not found in job "
+                            f"{connect_req.job_id}"
+                        ),
+                    )
+        elif not cfg.tenderbase_use_mock:
+            if connect_req.sup_id is None and connect_req.contact_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Provide sup_id, contact_id, or job_id for POST /run-supplier-connect.",
+                )
+            if connect_req.sup_id is None and connect_req.contact_id is not None:
+                resolved_sup_id = find_sup_id_by_contact_id(
+                    cfg.run_logs_dir, connect_req.contact_id
+                )
+                if resolved_sup_id is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=(
+                            f"contact_id {connect_req.contact_id} not found in local scrape "
+                            "logs; pass sup_id alongside contact_id."
+                        ),
+                    )
+                connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_id})
+            if connect_req.sup_id is not None and (
+                not connect_req.sup_id.isdigit() or int(connect_req.sup_id) <= 0
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="sup_id must be a positive integer TenderBase supplierId",
+                )
+        return _enqueue_job(cfg, worker, connect_req.to_pipeline_request())
 
     @router.get(
         "/status/{job_id}",

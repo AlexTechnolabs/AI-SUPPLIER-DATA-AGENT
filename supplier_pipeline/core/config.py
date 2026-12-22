@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Typed runtime settings for API, scraper agent, TenderBase, and outreach."""
+    """Typed runtime settings for API, scraper agent, TenderBase, and supplier connect."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -68,10 +68,10 @@ class Settings(BaseSettings):
     unipile_account_id: str = ""
     unipile_email_account_id: str = ""
 
-    # Outreach pacing & safety
-    outreach_min_delay_sec: int = Field(default=180, ge=0)
-    outreach_max_delay_sec: int = Field(default=480, ge=0)
-    outreach_default_limit: int = Field(default=25, ge=1)
+    # Supplier Connect pacing & safety
+    supplier_connect_min_delay_sec: int = Field(default=180, ge=0)
+    supplier_connect_max_delay_sec: int = Field(default=480, ge=0)
+    supplier_connect_default_limit: int = Field(default=25, ge=1)
 
     # Observability (Langfuse via OpenTelemetry)
     langfuse_enabled: bool = False
@@ -90,8 +90,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_delay_range(self) -> "Settings":
         # random.uniform(min, max) and pacing invariants require min <= max.
-        if self.outreach_min_delay_sec > self.outreach_max_delay_sec:
-            raise ValueError("outreach_min_delay_sec must be <= outreach_max_delay_sec")
+        if self.supplier_connect_min_delay_sec > self.supplier_connect_max_delay_sec:
+            raise ValueError(
+                "supplier_connect_min_delay_sec must be <= supplier_connect_max_delay_sec"
+            )
         return self
 
 

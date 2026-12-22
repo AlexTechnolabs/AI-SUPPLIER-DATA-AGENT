@@ -9,9 +9,9 @@ from supplier_pipeline.api.routes import create_router
 from supplier_pipeline.core.config import Settings, get_settings
 from supplier_pipeline.core.observability import configure_observability, shutdown_observability
 from supplier_pipeline.pipeline.worker import (
-    OutreachFn,
     PipelineWorker,
     ScraperFn,
+    SupplierConnectFn,
     TenderBaseFactory,
 )
 
@@ -36,7 +36,7 @@ def create_app(
     *,
     tenderbase_factory: TenderBaseFactory | None = None,
     scraper_fn: ScraperFn | None = None,
-    outreach_fn: OutreachFn | None = None,
+    supplier_connect_fn: SupplierConnectFn | None = None,
 ) -> FastAPI:
     """Assemble FastAPI app with sequential worker lifespan and API router."""
     cfg = get_settings() if settings is None else settings
@@ -44,7 +44,7 @@ def create_app(
         cfg,
         tenderbase_factory=tenderbase_factory,
         scraper_fn=scraper_fn,
-        outreach_fn=outreach_fn,
+        supplier_connect_fn=supplier_connect_fn,
     )
 
     @asynccontextmanager

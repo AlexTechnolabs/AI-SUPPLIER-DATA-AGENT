@@ -1,2 +1,2 @@
-"""Sequential workflow orchestration and pure-Python outreach execution."""
+"""Sequential workflow orchestration and pure-Python supplier connect execution."""
 

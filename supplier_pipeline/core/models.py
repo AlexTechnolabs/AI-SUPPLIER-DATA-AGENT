@@ -1,10 +1,10 @@
-"""Pydantic schemas shared across the API, TenderBase client, scraper, and outreach loop."""
+"""Pydantic schemas shared across API, TenderBase client, scraper, and supplier connect."""
 
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-OutreachStatus = Literal["Pending", "Sent", "Failed", "Skipped"]
+SupplierConnectStatus = Literal["Pending", "Sent", "Failed", "Skipped"]
 JobStatus = Literal["queued", "running", "completed", "stopped_rate_limit", "failed"]
 ResolvedMode = Literal["tenderbase", "input"]
 
@@ -90,13 +90,13 @@ class ContactRecord(BaseModel):
     email: str | None = None
     linkedin: str | None = None
     phone_no: str | None = None
-    email_sent_status: OutreachStatus = "Pending"
-    linkedin_connect_status: OutreachStatus = "Pending"
+    email_sent_status: SupplierConnectStatus = "Pending"
+    linkedin_connect_status: SupplierConnectStatus = "Pending"
     created_date: str | None = None
     updated_date: str | None = None
 
 
-class OutreachTemplate(BaseModel):
+class SupplierConnectTemplate(BaseModel):
     """Dynamic email and LinkedIn copy returned by TenderBase Template API."""
 
     email_subject: str
@@ -120,11 +120,12 @@ class PipelineRequest(BaseModel):
     max_pages: int = Field(default=5, ge=1, le=50)
     supplier_limit: int | None = Field(default=None, ge=1, le=50)
     run_scrape: bool = True
-    run_outreach: bool = True
-    outreach_limit: int = Field(default=25, ge=1, le=50)
+    run_supplier_connect: bool = True
+    supplier_connect_limit: int = Field(default=25, ge=1, le=50)
     dry_run: bool | None = None
     source_job_id: str | None = None
     sup_id: str | None = None
+    contact_id: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "PipelineRequest":
@@ -136,7 +137,13 @@ class PipelineRequest(BaseModel):
         """Resolve effective pipeline mode from explicit mode and provided inputs."""
         if self.mode == "tenderbase":
             return "tenderbase"
-        if self.mode == "input" or self.suppliers or self.source_job_id or self.sup_id:
+        if (
+            self.mode == "input"
+            or self.suppliers
+            or self.source_job_id
+            or self.sup_id
+            or self.contact_id
+        ):
             return "input"
         return "tenderbase"
 
@@ -151,7 +158,7 @@ class FullPipelineRequest(BaseModel):
                     "mode": "tenderbase",
                     "max_pages": 1,
                     "supplier_limit": 10,
-                    "outreach_limit": 25,
+                    "supplier_connect_limit": 25,
                 },
                 {
                     "mode": "input",
@@ -196,14 +203,16 @@ class FullPipelineRequest(BaseModel):
         le=50,
         description=(
             "Max suppliers (1-50) to fetch & scrape from TenderBase in this job "
-            "(controls GET /api/suppliers perPage; defaults to outreach_limit)."
+            "(controls GET /api/suppliers perPage; defaults to supplier_connect_limit)."
         ),
     )
-    outreach_limit: int = Field(
+    supplier_connect_limit: int = Field(
         default=25,
         ge=1,
         le=50,
-        description="Max contacts (1-50) to send email/LinkedIn outreach to in this job.",
+        description=(
+            "Max contacts (1-50) to send email/LinkedIn supplier connect messages to in this job."
+        ),
     )
     dry_run: bool | None = Field(
         default=None,
@@ -219,15 +228,15 @@ class FullPipelineRequest(BaseModel):
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
-        """Convert to a full scrape+outreach PipelineRequest."""
+        """Convert to a full scrape+supplier connect PipelineRequest."""
         return PipelineRequest(
             mode=self.mode,
             suppliers=self.suppliers,
             max_pages=self.max_pages,
             supplier_limit=self.supplier_limit,
             run_scrape=True,
-            run_outreach=True,
-            outreach_limit=self.outreach_limit,
+            run_supplier_connect=True,
+            supplier_connect_limit=self.supplier_connect_limit,
             dry_run=self.dry_run,
         )
 
@@ -299,55 +308,74 @@ class ScraperRequest(BaseModel):
             max_pages=self.max_pages,
             supplier_limit=self.limit,
             run_scrape=True,
-            run_outreach=False,
-            outreach_limit=self.limit,
+            run_supplier_connect=False,
+            supplier_connect_limit=self.limit,
         )
 
 
-class OutreachRequest(BaseModel):
-    """Request body for `POST /run-outreach` (Workflow 2 email + LinkedIn only)."""
+class SupplierConnectRequest(BaseModel):
+    """Request body for `POST /run-supplier-connect` (Workflow 2 email + LinkedIn only)."""
 
     model_config = ConfigDict(
         populate_by_name=True,
         json_schema_extra={
             "examples": [
+                {"sup_id": "347287"},
+                {"sup_id": "347287", "contact_id": 42},
+                {"contact_id": 42},
                 {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9"},
-                {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "sup_id": "1"},
             ]
         },
     )
 
+    sup_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sup_id", "supplierId"),
+        description=(
+            "TenderBase supplierId (e.g. '347287' or 347287): fetches live contacts via "
+            "GET /api/supplier/{supplierId} and sends supplier connect messages (no job_id needed)."
+        ),
+    )
+    contact_id: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("contact_id", "contactId"),
+        description=(
+            "Optional TenderBase contactId (e.g. 42) to message one contact. Best paired "
+            "with sup_id; if sent alone, sup_id is resolved from local scrape logs when available."
+        ),
+    )
     job_id: str | None = Field(
         default=None,
         validation_alias=AliasChoices("job_id", "source_job_id"),
         description=(
-            "32-char hex job_id returned by POST /run-scraper (required in live TenderBase "
-            "mode; also accepts alias 'source_job_id')."
+            "Optional 32-char hex job_id from POST /run-scraper "
+            "(for local testing or job-scoped supplier connect)."
         ),
     )
-    sup_id: str | None = Field(
-        default=None,
-        description=(
-            "Optional supplier ID filter: send outreach only to contacts for this sup_id "
-            "inside job_id."
-        ),
-    )
-    outreach_limit: int = Field(
+    supplier_connect_limit: int = Field(
         default=25,
         ge=1,
         le=50,
-        description="Max contacts (1-50) from the scrape job to message in this run.",
+        description="Max contacts (1-50) to message in this run.",
     )
     dry_run: bool | None = Field(
         default=None,
         description=(
-            "Test flag (defaults to .env DRY_RUN=false). Set true to simulate outreach "
+            "Test flag (defaults to .env DRY_RUN=false). Set true to simulate supplier connect "
             "without sending real emails or LinkedIn invites."
         ),
     )
 
+    @field_validator("sup_id", mode="before")
+    @classmethod
+    def _coerce_sup_id(cls, value: object) -> object:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
     @model_validator(mode="after")
-    def _normalize_ids(self) -> "OutreachRequest":
+    def _normalize_ids(self) -> "SupplierConnectRequest":
         if self.job_id is not None:
             self.job_id = self.job_id.strip() or None
         if self.sup_id is not None:
@@ -355,15 +383,16 @@ class OutreachRequest(BaseModel):
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
-        """Convert to an outreach-only PipelineRequest."""
+        """Convert to a supplier-connect-only PipelineRequest."""
         return PipelineRequest(
             mode="auto",
             run_scrape=False,
-            run_outreach=True,
-            outreach_limit=self.outreach_limit,
+            run_supplier_connect=True,
+            supplier_connect_limit=self.supplier_connect_limit,
             dry_run=self.dry_run,
             source_job_id=self.job_id,
             sup_id=self.sup_id,
+            contact_id=self.contact_id,
         )
 
 
@@ -399,7 +428,7 @@ class SupplierRunTrace(BaseModel):
     contacts_filtered_generic_email: int = 0
     contacts: list[ContactRecord] = Field(default_factory=list)
     usage: AgentUsageStats = Field(default_factory=AgentUsageStats)
-    outreach_results: list[dict[str, str]] = Field(default_factory=list)
+    supplier_connect_results: list[dict[str, str]] = Field(default_factory=list)
     error: str | None = None
 
 
