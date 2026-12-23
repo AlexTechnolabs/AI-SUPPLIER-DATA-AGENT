@@ -24,6 +24,7 @@ _ALLOWED_RAW_CONTENT_TYPES = frozenset(
 )
 _SERPER_URL = "https://google.serper.dev/search"
 _SERPER_PLACES_URL = "https://google.serper.dev/places"
+_QUOTED_BARE_DOMAIN_RE = re.compile(r'"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"')
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _HREF_RE = re.compile(
     r'<a\b[^>]*href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>',
@@ -392,7 +393,23 @@ def _format_serper_response(payload: dict[str, Any], num_results: int) -> str:
     return "\n\n".join(sections) if sections else "NO_RESULTS"
 
 
-async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
+_PLACE_NAME_STOPWORDS = frozenset(
+    {"ltd", "limited", "inc", "llc", "plc", "llp", "co", "uk", "group", "the", "and", "of"}
+)
+
+
+def _place_name_tokens(name: str) -> set[str]:
+    """Return meaningful lowercase tokens from a supplier name for /places matching."""
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", name.lower())
+        if len(tok) >= 2 and tok not in _PLACE_NAME_STOPWORDS
+    }
+
+
+async def google_places_serper(
+    deps: ScrapeDeps, query: str, *, supplier_name: str = ""
+) -> str:
     """Pre-check Google Business Profile via Serper /places (1 credit, 0 LLM tokens, fail-open)."""
     normalized = " ".join(query.strip().split())
     if not normalized or deps.serper_credits_used >= deps.settings.scraper_max_searches:
@@ -403,9 +420,10 @@ async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
         headers["X-API-KEY"] = deps.settings.serper_api_key
 
     try:
+        # Send `num` without `gl` so Serper returns up to N global candidates (not UK-locked).
         resp = await deps.http_client.post(
             _SERPER_PLACES_URL,
-            json={"q": normalized},
+            json={"q": normalized, "num": deps.settings.serper_num_results},
             headers=headers,
         )
         resp.raise_for_status()
@@ -418,10 +436,24 @@ async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
     if not isinstance(places, list) or not places:
         return ""
 
+    dict_places = [p for p in places if isinstance(p, dict)]
+    tokens = _place_name_tokens(supplier_name) if supplier_name else set()
+    if tokens:
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, place in enumerate(dict_places):
+            title = str(place.get("title") or "").lower()
+            score = sum(1 for tok in tokens if tok in title)
+            if score > 0:
+                scored.append((score, idx, place))
+        if not scored:
+            return ""
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        selected = [item[2] for item in scored[:3]]
+    else:
+        selected = dict_places[:3]
+
     lines: list[str] = []
-    for place in places[:3]:
-        if not isinstance(place, dict):
-            continue
+    for place in selected:
         parts: list[str] = []
         for key, label in (
             ("title", "Title"),
@@ -432,8 +464,12 @@ async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
             ("category", "Category"),
         ):
             val = place.get(key)
-            if isinstance(val, str) and val.strip():
-                parts.append(f"{label}: {val.strip()}")
+            if not (isinstance(val, str) and val.strip()):
+                continue
+            cleaned = val.strip()
+            if key == "website" and "google.com/goto" in cleaned.lower():
+                continue
+            parts.append(f"{label}: {cleaned}")
         if parts:
             lines.append("- " + " | ".join(parts))
 
@@ -448,6 +484,8 @@ async def google_places_serper(deps: ScrapeDeps, query: str) -> str:
 async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
     """Search Google via Serper and return Knowledge Graph, places, and organic snippets."""
     normalized = " ".join(query.strip().split())
+    # Serper rejects quoted bare domains (e.g. "werm.com") with HTTP 400.
+    normalized = _QUOTED_BARE_DOMAIN_RE.sub(r"\1", normalized)
     if not normalized:
         return "EMPTY_QUERY: Provide a non-empty search query."
     key = normalized.lower()

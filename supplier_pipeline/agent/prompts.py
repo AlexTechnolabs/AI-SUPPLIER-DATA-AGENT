@@ -1,6 +1,20 @@
 """System instructions and user-prompt builder aligned with the live n8n scraper."""
 
+import re
+
 from supplier_pipeline.core.models import SupplierInput
+
+_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:[\s,]+(?:pvt|private|ltd|limited|llp|inc|incorporated|plc|llc|co|corp|corporation)\.?)+$",
+    re.IGNORECASE,
+)
+
+
+def _extract_brand_name(name: str) -> str:
+    """Strip trailing legal entity suffixes to produce a clean search brand name."""
+    cleaned = " ".join(name.strip().split())
+    brand = _LEGAL_SUFFIX_RE.sub("", cleaned).strip(" ,.-")
+    return brand or cleaned
 
 _FREE_EMAIL_DOMAINS = frozenset(
     {
@@ -31,42 +45,53 @@ def _infer_website_from_email(email: str) -> str:
 
 
 DECISION_MAKER_INSTRUCTIONS = (
-    "You are a B2B Research and Tendering Lead Enrichment Agent. When given a company name, "
-    "address, country, city, pin-code or target role:\n"
-    "1. Use the `google_search` tool to find the company's official website and key "
-    'decision-makers on LinkedIn using queries like: site:linkedin.com "Founder" OR "CEO" '
-    '"<Company Name>" OR "TENDERING MANAGER" OR "Bid & Tender Roles" OR '
-    '"Procurement & Sourcing Roles" OR "Contracts & Commercial Roles" OR "Leadership Roles".\n'
-    "2. Use the `scrape_website` tool on the company's official homepage or /about or /contact "
-    "page to understand their product, value proposition, and contact details (email and "
-    "mobile/phone number).\n"
-    "3. Combine the LinkedIn search snippet data and website details, then return up to 3 "
-    "verified named human decision-makers discovered (Founder, Director, CTO, BDM, Operations, "
-    "Bid/Procurement) — never company/department names or /company/ LinkedIn URLs, and do not "
-    "drop a valid second contact. Never return generic emails like info@, contact@, sales@, "
-    "bids@, accounts@, or support@: if a known supplier email looks like a person, verify their "
-    "full name, senior role, and /in/ LinkedIn before saving; if it is generic, use its domain "
-    "only to find decision-makers and run 1 targeted search "
-    '("<Person Name>" "<Company>" email or "@<domain>") for a direct personal email/mobile '
-    'before leaving email as "Not Found". If the official website lists a general contact '
-    "mobile/phone number and no individual mobile is listed, attach it to the primary "
-    "decision-maker.\n"
-    'Never guess URLs or emails. If a field is not found, leave it as "Not Found". '
-    "Do not scrape linkedin.com or CAPTCHA registry sites (use search snippets for those), "
-    "and stop calling tools once verified contacts and personal email checks are complete "
-    "or 2 search turns find no web presence."
+    "You are a B2B Research and Tendering Lead Enrichment Agent. "
+    "Find all verified decision-makers matching the target roles requested in the user prompt "
+    "— do not skip any verified role holder.\n"
+    "Method:\n"
+    '1. `google_search`: Search "<Brand>" (CEO OR director OR owner OR founder) '
+    "(add city if helpful; drop city if no results). Registry/company snippets often list "
+    "directors and the official domain. Never scrape directory/social domains "
+    "(tracxn, zaubacorp, tofler, falconebiz, thecompanycheck, companycheck, linkedin, facebook) "
+    "— use their snippets only.\n"
+    '2. For each name found, start with "<Person Name>" <Brand> linkedin '
+    "(keep <Brand> unquoted); use site:linkedin.com/in only if plain results are noisy. "
+    'If step 1 gave no names, search: "<Brand>" (founder OR director OR CEO OR MD OR CTO) '
+    "linkedin (or site:linkedin.com/in if noisy).\n"
+    "3. `scrape_website`: Check the official homepage, /team, /about, or /contact only if the "
+    "domain is known and email/phone is still missing. Don't re-search emails/phones already "
+    "found on the official site or Places.\n"
+    "4. You may make up to 2 independent tool calls in one step. Never repeat a query or URL.\n"
+    "Rules:\n"
+    "- Quote only <Brand> or <Person Name>, never street addresses, bare domains, or legal "
+    "suffixes.\n"
+    "- Keep any person whose evidence ties them to this company even with partial info "
+    "(missing email/phone/LinkedIn is fine; use null — never return [] if a verified lead "
+    "exists).\n"
+    "- Never guess URLs or emails. Exclude HR/recruiter/intern titles, company/department names, "
+    "/company/ LinkedIn URLs, and generic inboxes (info@, contact@, sales@, bids@, accounts@, "
+    "support@).\n"
+    "- If no individual mobile is listed, attach the official site's general phone to the "
+    "primary contact.\n"
+    "- Respect the Budget line in the prompt; stop once the key target roles are covered, and "
+    "return all verified leads before budget runs out."
 )
 
 
-def build_supplier_prompt(supplier: SupplierInput, places_summary: str = "") -> str:
-    """Format supplier metadata, known TenderBase clues, and Places lead into the prompt."""
+def build_supplier_prompt(
+    supplier: SupplierInput,
+    places_summary: str = "",
+    *,
+    max_searches: int | None = None,
+    max_scrapes: int | None = None,
+) -> str:
+    """Format supplier metadata, known TenderBase clues, Places lead, and live budget."""
     lines = [
-        "Find the founder OR Bid & Tender Roles OR Procurement & Sourcing Roles OR "
-        "Contracts & Commercial Roles OR Leadership Roles OR CFO for the supplier below, "
-        "get their LinkedIn profile URL, title, direct personal email "
-        "(not generic info@/contact@), and mobile/phone number, and return "
-        "the structured contact details.",
+        "Target Roles: Founder, Owner, CEO/MD, Director, Leadership Roles, CFO, CTO, "
+        "Bid & Tender Roles, Procurement & Sourcing Roles, Contracts & Commercial Roles, "
+        "Operations Head, BDM (return every verified person found across these roles).",
         f"Supplier Name: {supplier.name}",
+        f"Brand: {_extract_brand_name(supplier.name)}",
     ]
     if supplier.address:
         lines.append(f"Supplier Address: {supplier.address}")
@@ -78,14 +103,21 @@ def build_supplier_prompt(supplier: SupplierInput, places_summary: str = "") -> 
             lines.append(f"Inferred Company Website (from supplier email domain): {inferred_site}")
     if supplier.supplier_email:
         lines.append(
-            "Known Supplier Email (clue only — verify person & role on LinkedIn/website; "
+            "Known Supplier Email (clue only — keep if it belongs to a real decision-maker; "
             f"never save generic inboxes): {supplier.supplier_email}"
         )
     if supplier.supplier_telephone:
         lines.append(f"Known Supplier Phone (clue only): {supplier.supplier_telephone}")
     if places_summary:
         lines.append(
-            "Google Business Profile candidates (verify name and address match before using):\n"
-            + places_summary
+            "Google Business Profile candidates (use if brand/region fits; if unclear, do at most "
+            "1 quick check or ignore and search normally):\n" + places_summary
         )
+    budget_parts: list[str] = []
+    if max_searches is not None:
+        budget_parts.append(f"{max_searches} searches")
+    if max_scrapes is not None:
+        budget_parts.append(f"{max_scrapes} website scrapes")
+    if budget_parts:
+        lines.append(f"Budget: up to {' and '.join(budget_parts)}.")
     return "\n".join(lines)

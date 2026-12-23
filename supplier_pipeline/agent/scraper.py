@@ -46,7 +46,7 @@ decision_maker_agent = Agent(
 _evidence_extractor_agent = Agent(
     output_type=SupplierResearchResult,
     instructions=(
-        "Extract up to 3 senior decision-makers strictly from the provided search/scrape "
+        "Extract all verified senior decision-makers strictly from the provided search/scrape "
         "evidence. Never guess emails or URLs; return an empty contacts list if none are found."
     ),
 )
@@ -151,7 +151,11 @@ async def scrape_supplier_decision_makers(
     run_usage = RunUsage()
     instructions = DECISION_MAKER_INSTRUCTIONS
     places_summary = ""
-    user_prompt = build_supplier_prompt(supplier)
+    user_prompt = build_supplier_prompt(
+        supplier,
+        max_searches=settings.scraper_max_searches,
+        max_scrapes=settings.scraper_max_scrapes,
+    )
 
     primary_messages: list[ModelMessage] = []
     fallback_messages: list[ModelMessage] = []
@@ -170,9 +174,15 @@ async def scrape_supplier_decision_makers(
             and not has_site_and_phone
         ):
             places_query = f"{supplier.name} {supplier.address}".strip()
-            places_summary = await google_places_serper(deps, places_query)
-            if places_summary:
-                user_prompt = build_supplier_prompt(supplier, places_summary=places_summary)
+            places_summary = await google_places_serper(
+                deps, places_query, supplier_name=supplier.name
+            )
+            user_prompt = build_supplier_prompt(
+                supplier,
+                places_summary=places_summary,
+                max_searches=max(0, settings.scraper_max_searches - deps.serper_credits_used),
+                max_scrapes=settings.scraper_max_scrapes,
+            )
         try:
             async with decision_maker_agent.iter(
                 user_prompt,

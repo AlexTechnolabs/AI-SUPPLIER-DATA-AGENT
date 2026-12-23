@@ -119,7 +119,7 @@ _EMPTY_VALUE_TOKENS = frozenset(
 def filter_decision_makers(
     contacts: list[DecisionMakerContact],
 ) -> tuple[list[DecisionMakerContact], int, int]:
-    """Drop HR roles and blank names, strip generic role emails, deduplicate, and cap at 5."""
+    """Drop HR roles and blank names, strip generic role emails, and deduplicate."""
     kept: list[DecisionMakerContact] = []
     seen_keys: set[tuple[str, str, str]] = set()
     filtered_hr = 0
@@ -160,8 +160,6 @@ def filter_decision_makers(
                 phone_no=phone,
             )
         )
-        if len(kept) >= 5:
-            break
 
     return kept, filtered_hr, filtered_generic_email
 
