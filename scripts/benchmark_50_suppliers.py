@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import csv
+import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,10 +82,28 @@ def _trace_to_csv_row(idx: int, trace: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _load_suppliers_from_trace(trace_path: Path, limit: int) -> list[dict[str, str]]:
+    """Load exact frozen suppliers from a saved agent trace JSON to prevent list drift."""
+    payload = json.loads(trace_path.read_text(encoding="utf-8"))
+    raw = payload.get("suppliers") or []
+    suppliers = [
+        {
+            "sup_id": str(item["sup_id"]),
+            "name": str(item["supplier_name"]),
+            "address": str(item.get("supplier_address") or ""),
+        }
+        for item in raw[:limit]
+    ]
+    if not suppliers:
+        raise ValueError(f"No suppliers found in trace file: {trace_path}")
+    return suppliers
+
+
 async def run_benchmark(
     *,
     limit: int = 50,
     output_csv: Path | None = None,
+    from_trace: Path | None = None,
     settings: Settings | None = None,
     tenderbase_factory: TenderBaseFactory | None = None,
     scraper_fn: ScraperFn | None = None,
@@ -99,7 +118,16 @@ async def run_benchmark(
     else:
         origin = allowed[0]
 
-    max_pages = max(1, min(50, (limit + cfg.tenderbase_page_size - 1) // cfg.tenderbase_page_size))
+    if from_trace is not None:
+        frozen_suppliers = _load_suppliers_from_trace(from_trace, limit)
+        request_body: dict[str, Any] = {"mode": "input", "suppliers": frozen_suppliers}
+        expected_count = len(frozen_suppliers)
+    else:
+        max_pages = max(
+            1, min(50, (limit + cfg.tenderbase_page_size - 1) // cfg.tenderbase_page_size)
+        )
+        request_body = {"mode": "tenderbase", "max_pages": max_pages, "limit": limit}
+        expected_count = limit
     factory = ReadOnlyTenderBaseClient if tenderbase_factory is None else tenderbase_factory
     app = create_app(cfg, tenderbase_factory=factory, scraper_fn=scraper_fn)
 
@@ -123,11 +151,15 @@ async def run_benchmark(
             resp = await client.post(
                 "/run-scraper",
                 headers={"Origin": origin},
-                json={"mode": "tenderbase", "max_pages": max_pages, "limit": limit},
+                json=request_body,
             )
             resp.raise_for_status()
             job_id = resp.json()["job_id"]
-            print(f"Started read-only benchmark job_id={job_id} limit={limit} csv={output_csv}")
+            source_label = f"trace={from_trace}" if from_trace is not None else "mode=tenderbase"
+            print(
+                f"Started read-only benchmark job_id={job_id} count={expected_count} "
+                f"{source_label} csv={output_csv}"
+            )
 
             wall_t0 = time.perf_counter()
             written_count = 0
@@ -161,7 +193,7 @@ async def run_benchmark(
                         totals[key] += int(row[key] or 0)
 
                     print(
-                        f"[{written_count}/{limit}] sup_id={row['sup_id']} "
+                        f"[{written_count}/{expected_count}] sup_id={row['sup_id']} "
                         f"| {row['supplier_name']} | {row['duration_sec']}s "
                         f"| contacts={row['contacts_kept']} | tokens={row['total_tokens']} "
                         f"| credits={row['serper_credits_used']}"
@@ -223,8 +255,16 @@ def main() -> None:
         default=None,
         help="Optional output CSV path (default: logs/benchmark_<limit>_<timestamp>.csv).",
     )
+    parser.add_argument(
+        "--from-trace",
+        type=Path,
+        default=None,
+        help="Replay exact suppliers from a saved agent trace JSON (mode='input', read-only).",
+    )
     args = parser.parse_args()
-    asyncio.run(run_benchmark(limit=args.limit, output_csv=args.output))
+    asyncio.run(
+        run_benchmark(limit=args.limit, output_csv=args.output, from_trace=args.from_trace)
+    )
 
 
 if __name__ == "__main__":

@@ -40,6 +40,66 @@ _CAPTCHA_MARKERS = (
     "requiring captcha",
     "verify you are not a bot",
     "enable javascript and cookies",
+    "robot challenge",
+)
+_DATA_BROKER_DOMAINS = (
+    "rocketreach.co",
+    "zoominfo.com",
+    "lusha.com",
+    "signalhire.com",
+    "contactout.com",
+    "apollo.io",
+)
+_NON_SCRAPE_SUBSTRINGS = (
+    "tracxn",
+    "zaubacorp",
+    "tofler",
+    "falconebiz",
+    "thecompanycheck",
+    "companycheck",
+    "companyshark",
+    "endole",
+    "pomanda",
+    "linkedin.",
+    "facebook.",
+    "find-and-update.company-information.service.gov.uk",
+    "google.com/goto",
+    *_DATA_BROKER_DOMAINS,
+)
+_BLOCKED_SUBDOMAIN_RE = re.compile(
+    r"^(?:dev|staging|test|beta|demo|uat|sandbox)\.",
+    re.IGNORECASE,
+)
+_PEOPLE_PATH_RE = re.compile(
+    r"/(?:team|staff|people|leadership|head-office|about|contact|management|directors?|"
+    r"ourteam|meet-the-team|board)\b",
+    re.IGNORECASE,
+)
+_STATIC_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|pdf|zip|xml|json|woff2?|ttf|eot|mp4|mp3)$",
+    re.IGNORECASE,
+)
+_JUNK_PATH_RE = re.compile(
+    r"(?:privacy|cookie|terms|legal|gdpr|accessibility|disclaimer|login|signin|sign-in|register|"
+    r"cart|checkout|basket|wp-json|wp-content|wp-admin|feed|tag/|category/|author/|search\?)",
+    re.IGNORECASE,
+)
+_SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+_HIGH_SIGNAL_PATH_RE = re.compile(
+    r"(?:team|people|leadership|management|board|director|staff|about|contact|who-we-are|"
+    r"news|press|appoint|head-office|our-story|company|investor|meet)",
+    re.IGNORECASE,
+)
+_POSTCODE_NORM_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.IGNORECASE)
+_BAD_SCRAPE_PREFIXES = (
+    "BLOCKED_",
+    "INVALID_",
+    "EMPTY_",
+    "UNRESOLVABLE_",
+    "ALREADY_",
+    "SCRAPE_BUDGET",
+    "CAPTCHA_BLOCKED",
+    "SCRAPE_FAILED",
 )
 _LINKEDIN_IN_RE = re.compile(
     r"https?://(?:[\w-]+\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+",
@@ -121,9 +181,51 @@ def validate_scrape_url(url: str) -> str:
             "BLOCKED_LINKEDIN: LinkedIn profiles cannot be scraped via Jina. "
             "Use google_search snippets instead."
         )
+    if (host == "google.com" or host.endswith(".google.com")) and parts.path.startswith("/goto"):
+        raise ValueError(
+            "BLOCKED_REDIRECT: Google redirect URLs cannot be scraped; use the real domain instead."
+        )
 
     _resolve_public_ip(host)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+
+
+def url_dedup_key(url: str) -> str:
+    """Normalize URL to host+path (ignoring scheme and www.) so http/https duplicates collide."""
+    parts = urlsplit((url or "").strip())
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    path = parts.path.rstrip("/").lower()
+    return f"{host}{path}"
+
+
+def is_allowed_official_url(url: str) -> tuple[bool, str]:
+    """Reject empty, non-HTTP, directory/data-broker, and dev/staging URLs."""
+    raw = (url or "").strip()
+    if not raw or not raw.startswith(("http://", "https://")):
+        return False, "INVALID_URL"
+    if any(sub in raw.lower() for sub in _NON_SCRAPE_SUBSTRINGS):
+        return False, f"BLOCKED_DOMAIN: {raw}"
+    host = (urlsplit(raw).hostname or "").lower()
+    if not host:
+        return False, "MISSING_HOST"
+    if _BLOCKED_SUBDOMAIN_RE.match(host):
+        return False, f"BLOCKED_SUBDOMAIN: {host}"
+    return True, ""
+
+
+def extract_official_host(url: str | None) -> str:
+    """Return bare official domain host (no www.), or empty string for blocked/directory URLs."""
+    if not url:
+        return ""
+    raw = url.strip()
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    host = (urlsplit(raw).hostname or "").lower()
+    if not host or any(sub in host for sub in _NON_SCRAPE_SUBSTRINGS):
+        return ""
+    if _BLOCKED_SUBDOMAIN_RE.match(host):
+        return ""
+    return host.removeprefix("www.")
 
 
 class _SSRFSafeNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -376,19 +478,42 @@ def _format_serper_response(payload: dict[str, Any], num_results: int) -> str:
         for item in organic[:num_results]:
             title = item.get("title", "")
             link = item.get("link", "")
+            displayed_link = str(item.get("displayedLink") or "").strip()
+            combined_url = f"{link} {displayed_link}".lower()
+            # Masked-email data brokers waste tokens without yielding usable contacts.
+            if any(domain in combined_url for domain in _DATA_BROKER_DOMAINS):
+                continue
             snippet = item.get("snippet", "")
-            entry = f"- {title}\n  URL: {link}\n  Snippet: {snippet}"
+            if "google.com/goto" in link.lower():
+                if displayed_link:
+                    first_tok = displayed_link.split(None, 1)[0]
+                    parsed = urlsplit(first_tok)
+                    # Expose clean origin root so the agent avoids copying breadcrumb text.
+                    root_hint = (
+                        f" (Root: {parsed.scheme}://{parsed.netloc})"
+                        if parsed.scheme in {"http", "https"} and parsed.netloc
+                        else ""
+                    )
+                    url_line = f"  Source: {displayed_link}{root_hint}\n"
+                else:
+                    url_line = ""
+            else:
+                url_line = f"  URL: {link}\n"
+            entry = f"- {title}\n{url_line}  Snippet: {snippet}"
             sitelinks = item.get("sitelinks")
             if isinstance(sitelinks, list) and sitelinks:
                 sl_parts = [
                     f"{sl.get('title', '').strip()} ({sl.get('link', '').strip()})".strip()
                     for sl in sitelinks[:4]
-                    if isinstance(sl, dict) and str(sl.get("link", "")).strip()
+                    if isinstance(sl, dict)
+                    and str(sl.get("link", "")).strip()
+                    and "google.com/goto" not in str(sl.get("link", "")).lower()
                 ]
                 if sl_parts:
                     entry += f"\n  Sitelinks: {', '.join(sl_parts)}"
             org_lines.append(entry)
-        sections.append("\n".join(org_lines))
+        if org_lines:
+            sections.append("\n".join(org_lines))
 
     return "\n\n".join(sections) if sections else "NO_RESULTS"
 
@@ -445,6 +570,15 @@ async def google_places_serper(
             score = sum(1 for tok in tokens if tok in title)
             if score > 0:
                 scored.append((score, idx, place))
+        if not scored:
+            # Fall back to exact UK postcode match in address to catch rebranded companies.
+            pc_match = _POSTCODE_NORM_RE.search(normalized)
+            if pc_match:
+                target_pc = re.sub(r"\s+", "", pc_match.group(1)).lower()
+                for idx, place in enumerate(dict_places):
+                    addr = re.sub(r"\s+", "", str(place.get("address") or "")).lower()
+                    if target_pc and target_pc in addr:
+                        scored.append((1, idx, place))
         if not scored:
             return ""
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -567,7 +701,7 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
     deps.urls_scraped.append(clean_url)
 
     jina_url = f"{deps.settings.jina_reader_base.rstrip('/')}/{clean_url}"
-    headers: dict[str, str] = {}
+    headers: dict[str, str] = {"X-Remove-Selector": "nav, header, footer, aside"}
     if deps.settings.jina_api_key:
         headers["Authorization"] = f"Bearer {deps.settings.jina_api_key}"
 
@@ -637,4 +771,240 @@ async def scrape_website_jina(deps: ScrapeDeps, url: str) -> str:
     content = enriched[: deps.settings.scrape_max_chars]
     deps.evidence.append(f"[Scraped: {clean_url}]\n{content}")
     return content
+
+
+async def fetch_raw_html_body(
+    http_client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_bytes: int = _RAW_HTML_MAX_BYTES,
+    _hop: int = 0,
+) -> tuple[str, str, str]:
+    """Stream raw HTML/XML (512 KB cap) with 1 SSRF-validated same-host redirect hop."""
+    _ensure_ssrf_safe_client(http_client)
+    try:
+        async with http_client.stream("GET", url, follow_redirects=False, timeout=10.0) as resp:
+            if (
+                resp.status_code in {301, 302, 303, 307, 308}
+                and _hop == 0
+                and resp.headers.get("location")
+            ):
+                next_url = urljoin(url, resp.headers["location"].strip())
+                if extract_official_host(next_url) == extract_official_host(url):
+                    try:
+                        next_clean = await asyncio.to_thread(validate_scrape_url, next_url)
+                    except ValueError:
+                        return "", "", url
+                    return await fetch_raw_html_body(
+                        http_client, next_clean, max_bytes=max_bytes, _hop=1
+                    )
+                return "", "", url
+            if resp.status_code != 200:
+                return "", "", url
+            ctype = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            allowed = _ALLOWED_RAW_CONTENT_TYPES | {"application/xml", "text/xml"}
+            if ctype and ctype not in allowed:
+                return "", "", url
+            chunks: list[bytes] = []
+            read = 0
+            async for chunk in resp.aiter_bytes():
+                rem = max_bytes - read
+                if rem <= 0:
+                    break
+                piece = chunk[:rem]
+                chunks.append(piece)
+                read += len(piece)
+                if read >= max_bytes:
+                    break
+            raw_bytes = b"".join(chunks)
+            enc = resp.encoding or "utf-8"
+            try:
+                raw_markup = raw_bytes.decode(enc, errors="replace")
+            except LookupError:
+                raw_markup = raw_bytes.decode("utf-8", errors="replace")
+    except httpx.HTTPError:
+        return "", "", url
+    cleaned = _STRIP_HTML_BLOCKS_RE.sub(" ", raw_markup)
+    visible = " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
+    return raw_markup, visible, url
+
+
+def _is_good_site_link(url: str, base_host: str, base_key: str) -> bool:
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"}:
+        return False
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if host != base_host:
+        return False
+    if _BLOCKED_SUBDOMAIN_RE.match((parts.hostname or "").lower()):
+        return False
+    if _STATIC_EXT_RE.search(parts.path) or _JUNK_PATH_RE.search(url):
+        return False
+    return url_dedup_key(url) != base_key
+
+
+async def extract_site_links_and_sitemap(
+    http_client: httpx.AsyncClient,
+    raw_html: str,
+    base_url: str,
+    *,
+    max_links: int = 25,
+) -> list[str]:
+    """Harvest deduplicated same-host links (with /sitemap.xml fallback when HTML yields <6)."""
+    base_parts = urlsplit(base_url)
+    base_host = (base_parts.hostname or "").lower().removeprefix("www.")
+    base_key = url_dedup_key(base_url)
+    if not base_host or max_links <= 0:
+        return []
+
+    found: list[tuple[int, int, str]] = []
+    seen_keys: set[str] = {base_key}
+    for href, inner_html in _HREF_RE.findall(raw_html):
+        raw_href = href.strip()
+        if not raw_href or raw_href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        resolved = urljoin(base_url, raw_href)
+        parts = urlsplit(resolved)
+        clean = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        if not _is_good_site_link(clean, base_host, base_key):
+            continue
+        lkey = url_dedup_key(clean)
+        if lkey in seen_keys:
+            continue
+        seen_keys.add(lkey)
+        anchor = " ".join(_HTML_TAG_RE.sub(" ", inner_html).split())[:45]
+        label = f"{clean} ({anchor})" if anchor else clean
+        priority = 0 if _HIGH_SIGNAL_PATH_RE.search(f"{parts.path} {anchor}") else 1
+        depth = parts.path.strip("/").count("/")
+        found.append((priority, depth, label))
+
+    found.sort(key=lambda item: (item[0], item[1], len(item[2])))
+    links = [item[2] for item in found[:max_links]]
+
+    if len(links) < 6:
+        sitemap_url = f"{base_parts.scheme}://{base_parts.netloc}/sitemap.xml"
+        try:
+            sm_clean = await asyncio.to_thread(validate_scrape_url, sitemap_url)
+            sm_raw, _, _ = await fetch_raw_html_body(
+                http_client, sm_clean, max_bytes=256 * 1024
+            )
+            if sm_raw:
+                sm_found: list[tuple[int, int, str]] = []
+                for loc in _SITEMAP_LOC_RE.findall(sm_raw):
+                    if not _is_good_site_link(loc, base_host, base_key):
+                        continue
+                    lkey = url_dedup_key(loc)
+                    if lkey in seen_keys:
+                        continue
+                    seen_keys.add(lkey)
+                    p = urlsplit(loc)
+                    prio = 0 if _HIGH_SIGNAL_PATH_RE.search(p.path) else 1
+                    sm_found.append((prio, p.path.strip("/").count("/"), loc))
+                sm_found.sort(key=lambda item: (item[0], item[1], len(item[2])))
+                for _, _, loc in sm_found:
+                    links.append(loc)
+                    if len(links) >= max_links:
+                        break
+        except ValueError:
+            pass
+    return links[:max_links]
+
+
+async def scrape_official_page_rich(
+    deps: ScrapeDeps,
+    url: str,
+    *,
+    max_links: int = 25,
+) -> tuple[str, list[str], str]:
+    """Scrape an official page with DNS retry, Jina chrome strip, and link/sitemap harvest."""
+    ok, reason = is_allowed_official_url(url)
+    if not ok:
+        return "", [], f"{url} -> {reason}"
+
+    clean_url = ""
+    for attempt in range(2):
+        try:
+            clean_url = await asyncio.to_thread(validate_scrape_url, url)
+            break
+        except ValueError as exc:
+            err_msg = str(exc)
+            if attempt == 0 and "UNRESOLVABLE_HOST" in err_msg:
+                await asyncio.sleep(0.3)
+                continue
+            return "", [], f"{url} -> {err_msg}"
+
+    _ensure_ssrf_safe_client(deps.http_client)
+    key = url_dedup_key(clean_url)
+    if key in deps.seen_urls:
+        return "", [], ""
+    if len(deps.urls_scraped) >= deps.settings.scraper_max_scrapes:
+        return "", [], f"{url} -> SCRAPE_BUDGET_REACHED"
+
+    deps.seen_urls.add(key)
+    deps.urls_scraped.append(clean_url)
+
+    path = urlsplit(clean_url).path or "/"
+    max_chars = (
+        max(deps.settings.scrape_max_chars, deps.settings.scraper_evidence_max_chars)
+        if _PEOPLE_PATH_RE.search(path)
+        else deps.settings.scrape_max_chars
+    )
+    jina_url = f"{deps.settings.jina_reader_base.rstrip('/')}/{clean_url}"
+    headers: dict[str, str] = {"X-Remove-Selector": "nav, header, footer, aside"}
+    if deps.settings.jina_api_key:
+        headers["Authorization"] = f"Bearer {deps.settings.jina_api_key}"
+
+    raw_markup, visible_text, final_url = await fetch_raw_html_body(deps.http_client, clean_url)
+    if not raw_markup and clean_url.startswith("https://"):
+        raw_markup, visible_text, final_url = await fetch_raw_html_body(
+            deps.http_client, f"http://{clean_url[len('https://'):]}"
+        )
+    site_links = (
+        await extract_site_links_and_sitemap(
+            deps.http_client, raw_markup, final_url, max_links=max_links
+        )
+        if raw_markup
+        else []
+    )
+
+    cleaned_md = ""
+    jina_err = ""
+    try:
+        resp = await deps.http_client.get(jina_url, headers=headers)
+        if resp.status_code == 200 and resp.text.strip():
+            if _is_captcha_wall(resp.text) and (
+                not visible_text or _is_captcha_wall(visible_text)
+            ):
+                return "", [], f"{clean_url} -> CAPTCHA_BLOCKED"
+            cleaned_md = re.sub(r"\n{3,}", "\n\n", _MD_IMAGE_RE.sub("", resp.text)).strip()
+        else:
+            jina_err = f"Jina HTTP {resp.status_code}"
+    except httpx.HTTPError as exc:
+        jina_err = f"Jina {type(exc).__name__}: {exc}"
+
+    if not cleaned_md:
+        deps.seen_urls.discard(key)
+        if clean_url in deps.urls_scraped:
+            deps.urls_scraped.remove(clean_url)
+        fb_settings = deps.settings.model_copy(update={"scrape_max_chars": max_chars})
+        fb_deps = ScrapeDeps(
+            settings=fb_settings,
+            http_client=deps.http_client,
+            seen_queries=deps.seen_queries,
+            seen_urls=deps.seen_urls,
+            queries_run=deps.queries_run,
+            urls_scraped=deps.urls_scraped,
+            serper_credits_used=deps.serper_credits_used,
+            places_result=deps.places_result,
+            evidence=deps.evidence,
+        )
+        fb_text = await scrape_website_jina(fb_deps, clean_url)
+        if not fb_text or fb_text.startswith(_BAD_SCRAPE_PREFIXES):
+            return "", [], f"{clean_url} -> {jina_err}; fallback={fb_text[:100]}"
+        return fb_text, site_links, ""
+
+    enriched = extract_contact_hints(cleaned_md, extra_text=visible_text)
+    content = enriched[:max_chars]
+    deps.evidence.append(f"[Scraped: {clean_url}]\n{content}")
+    return content, site_links, ""
 

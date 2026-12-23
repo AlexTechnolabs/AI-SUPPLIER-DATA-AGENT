@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
 
     # Search & scraping (Workflow 1)
+    scraper_engine: Literal["react", "graph"] = "react"
     serper_api_key: str = ""
     serper_num_results: int = Field(default=10, ge=1)
     serper_max_chars: int = Field(default=8000, ge=1)

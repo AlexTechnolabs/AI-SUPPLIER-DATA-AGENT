@@ -83,7 +83,7 @@ class DecisionMakerContact(BaseModel):
 class SupplierResearchResult(BaseModel):
     """Structured output returned by the PydanticAI decision-maker agent."""
 
-    contacts: list[DecisionMakerContact] = Field(default_factory=list, max_length=5)
+    contacts: list[DecisionMakerContact] = Field(default_factory=list)
 
 
 class ContactRecord(BaseModel):
