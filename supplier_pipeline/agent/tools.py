@@ -571,18 +571,23 @@ async def google_places_serper(
             if score > 0:
                 scored.append((score, idx, place))
         if not scored:
-            # Fall back to exact UK postcode match in address to catch rebranded companies.
+            # Rebranded entities (e.g. Andwis Entrances -> Etron UK) may share the exact postcode.
             pc_match = _POSTCODE_NORM_RE.search(normalized)
-            if pc_match:
-                target_pc = re.sub(r"\s+", "", pc_match.group(1)).lower()
-                for idx, place in enumerate(dict_places):
-                    addr = re.sub(r"\s+", "", str(place.get("address") or "")).lower()
-                    if target_pc and target_pc in addr:
-                        scored.append((1, idx, place))
-        if not scored:
-            return ""
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        selected = [item[2] for item in scored[:3]]
+            if not pc_match:
+                return ""
+            target_pc = re.sub(r"\s+", "", pc_match.group(1)).lower()
+            postcode_hits = [
+                p
+                for p in dict_places
+                if target_pc
+                and target_pc in re.sub(r"\s+", "", str(p.get("address") or "")).lower()
+            ]
+            if not postcode_hits:
+                return ""
+            selected = postcode_hits[:2]
+        else:
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            selected = [item[2] for item in scored[:3]]
     else:
         selected = dict_places[:3]
 
