@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     allowed_origins: str = ""
     run_logs_dir: Path = Path("logs/runs")
     dry_run: bool = False
+    max_queued_jobs: int = Field(default=5, ge=1)
 
     # LLM (Workflow 1 only; provider-agnostic for PydanticAI)
     llm_model: str = "openai:gpt-4o-mini"

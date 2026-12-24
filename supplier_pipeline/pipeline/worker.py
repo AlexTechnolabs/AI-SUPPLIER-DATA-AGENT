@@ -53,6 +53,21 @@ def _job_mode_label(req: PipelineRequest) -> str:
     return "scraper" if req.run_scrape else "connect"
 
 
+def _request_signature(req: PipelineRequest) -> tuple[Any, ...]:
+    """Return a normalized deduplication key for anti-spam in-flight job checks."""
+    label = _job_mode_label(req)
+    if req.source_job_id:
+        return ("job", label, req.source_job_id, req.sup_id or "", req.contact_id or 0)
+    if req.sup_id or req.contact_id:
+        return ("target", label, req.sup_id or "", req.contact_id or 0)
+    if req.suppliers:
+        targets = tuple(
+            sorted((s.sup_id.strip() or s.name.strip().lower()) for s in req.suppliers)
+        )
+        return ("input", label, targets)
+    return ("batch", label)
+
+
 def _emit(on_progress: ProgressFn | None, event: dict[str, Any]) -> None:
     if on_progress is not None:
         on_progress(event)
@@ -567,6 +582,7 @@ class PipelineWorker:
         self._queue: asyncio.Queue[tuple[str, PipelineRequest]] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._queued_jobs: list[dict[str, Any]] = []
+        self._in_flight_signatures: dict[str, tuple[Any, ...]] = {}
         self._event_seq = 0
         self._live: dict[str, Any] = _initial_live_state()
 
@@ -832,8 +848,17 @@ class PipelineWorker:
                 error=halted,
             )
 
+    def find_in_flight_duplicate(self, req: PipelineRequest) -> str | None:
+        """Return matching running/queued job_id if an equivalent request is already active."""
+        sig = _request_signature(req)
+        for active_job_id, active_sig in self._in_flight_signatures.items():
+            if active_sig == sig:
+                return active_job_id
+        return None
+
     def enqueue(self, job_id: str, req: PipelineRequest) -> None:
         """Push a validated job onto the sequential FIFO queue."""
+        self._in_flight_signatures[job_id] = _request_signature(req)
         self._queued_jobs.append(
             {
                 "job_id": job_id,
@@ -884,5 +909,6 @@ class PipelineWorker:
                     finished_at=utc_now_iso(),
                 )
             finally:
+                self._in_flight_signatures.pop(job_id, None)
                 self._queue.task_done()
 

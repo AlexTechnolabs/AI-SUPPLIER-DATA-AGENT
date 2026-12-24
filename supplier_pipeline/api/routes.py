@@ -144,6 +144,24 @@ def _enqueue_job(
     worker: PipelineWorker,
     payload: PipelineRequest,
 ) -> JobAcceptedResponse:
+    # Reject duplicates and full-queue spam before writing any run log file.
+    duplicate_job_id = worker.find_in_flight_duplicate(payload)
+    if duplicate_job_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"A matching job is already running or queued (job_id={duplicate_job_id}). "
+                "Poll GET /status/{job_id} or GET /live-status before submitting again."
+            ),
+        )
+    if worker.queue_depth >= cfg.max_queued_jobs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Queue is full (max {cfg.max_queued_jobs} waiting jobs). "
+                "Wait for active jobs to finish."
+            ),
+        )
     effective_dry_run = cfg.dry_run if payload.dry_run is None else payload.dry_run
     run = create_run(
         cfg.run_logs_dir,
