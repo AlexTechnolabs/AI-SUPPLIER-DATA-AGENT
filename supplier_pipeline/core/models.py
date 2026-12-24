@@ -142,7 +142,7 @@ class PipelineRequest(BaseModel):
     supplier_limit: int | None = Field(default=None, ge=1, le=50)
     run_scrape: bool = True
     run_supplier_connect: bool = True
-    supplier_connect_limit: int = Field(default=25, ge=1, le=50)
+    supplier_connect_limit: int | None = Field(default=None, ge=1)
     dry_run: bool | None = None
     source_job_id: str | None = None
     sup_id: str | None = None
@@ -180,7 +180,6 @@ class FullPipelineRequest(BaseModel):
                     "mode": "tenderbase",
                     "max_pages": 1,
                     "supplier_limit": 10,
-                    "supplier_connect_limit": 25,
                 },
                 {"sup_id": "347287"},
                 {
@@ -229,21 +228,21 @@ class FullPipelineRequest(BaseModel):
             "Max pages (1-50) to fetch from TenderBase GET /api/suppliers in 'tenderbase' mode."
         ),
     )
-    supplier_limit: int | None = Field(
-        default=None,
-        ge=1,
-        le=50,
-        description=(
-            "Max suppliers (1-50) to fetch & scrape from TenderBase in this job "
-            "(controls GET /api/suppliers perPage; defaults to supplier_connect_limit)."
-        ),
-    )
-    supplier_connect_limit: int = Field(
+    supplier_limit: int = Field(
         default=25,
         ge=1,
         le=50,
         description=(
-            "Max contacts (1-50) to send email/LinkedIn supplier connect messages to in this job."
+            "Max suppliers (1-50) to fetch & scrape from TenderBase in this job "
+            "(controls GET /api/suppliers perPage)."
+        ),
+    )
+    supplier_connect_limit: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional max contacts to message in this job; omit or null (default) to connect "
+            "ALL discovered contacts, stopping immediately on Unipile 422."
         ),
     )
     dry_run: bool | None = Field(
@@ -412,11 +411,13 @@ class SupplierConnectRequest(BaseModel):
             "(for local testing or job-scoped supplier connect)."
         ),
     )
-    supplier_connect_limit: int = Field(
-        default=25,
+    supplier_connect_limit: int | None = Field(
+        default=None,
         ge=1,
-        le=50,
-        description="Max contacts (1-50) to message in this run.",
+        description=(
+            "Optional max contacts to message in this run; omit or null (default) to connect "
+            "ALL pending contacts, stopping immediately on Unipile 422."
+        ),
     )
     dry_run: bool | None = Field(
         default=None,

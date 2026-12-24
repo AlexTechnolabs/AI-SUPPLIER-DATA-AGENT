@@ -28,7 +28,6 @@ _PIPELINE_EXAMPLES = {
             "mode": "tenderbase",
             "max_pages": 1,
             "supplier_limit": 10,
-            "supplier_connect_limit": 25,
         },
     },
     "by_supplier_id": {
@@ -122,7 +121,7 @@ _SUPPLIER_CONNECT_EXAMPLES = {
             "Sends email + LinkedIn sequentially for all pending contacts in the given "
             "scrape job_id."
         ),
-        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9", "supplier_connect_limit": 25},
+        "value": {"job_id": "82fbc95c93da4e16bd89b5f9d8aecfa9"},
     },
 }
 

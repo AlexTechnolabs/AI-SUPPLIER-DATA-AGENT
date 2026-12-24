@@ -114,7 +114,13 @@ async def _collect_suppliers(
         return normalized, 0
 
     target_limit = (
-        req.supplier_limit if req.supplier_limit is not None else req.supplier_connect_limit
+        req.supplier_limit
+        if req.supplier_limit is not None
+        else (
+            req.supplier_connect_limit
+            if req.supplier_connect_limit is not None
+            else settings.supplier_connect_default_limit
+        )
     )
     collected: list[SupplierInput] = []
     pages_fetched = 0

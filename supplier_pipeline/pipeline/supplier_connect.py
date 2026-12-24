@@ -63,8 +63,7 @@ async def run_supplier_connect_for_contacts(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> SupplierConnectSummary:
     """Send email + LinkedIn supplier connect sequentially with idempotency, jitter, and 422."""
-    max_items = settings.supplier_connect_default_limit if limit is None else limit
-    batch = items[:max_items]
+    batch = items if limit is None else items[:limit]
     summary = SupplierConnectSummary()
     tracer = get_tracer("supplier_pipeline.supplier_connect")
 
