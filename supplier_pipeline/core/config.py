@@ -31,9 +31,9 @@ class Settings(BaseSettings):
     serper_max_chars: int = Field(default=8000, ge=1)
     jina_reader_base: str = "https://r.jina.ai/"
     jina_api_key: str = ""
-    scrape_max_chars: int = Field(default=4000, ge=1)
-    scraper_max_searches: int = Field(default=6, ge=1)
-    scraper_max_scrapes: int = Field(default=2, ge=1)
+    scrape_max_chars: int = Field(default=6000, ge=1)
+    scraper_max_searches: int = Field(default=10, ge=1)
+    scraper_max_scrapes: int = Field(default=10, ge=1)
     scraper_request_limit: int = Field(default=10, ge=1)
     scraper_tool_calls_limit: int = Field(default=25, ge=1)
     scraper_fallback_request_limit: int = Field(default=2, ge=1)
