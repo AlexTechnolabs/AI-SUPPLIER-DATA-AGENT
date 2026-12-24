@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 from supplier_pipeline.agent.scraper import scrape_supplier_decision_makers
 from supplier_pipeline.clients.tenderbase import (
-    LocalTenderBaseClient,
     TenderBaseClient,
     create_tenderbase_client,
 )
@@ -22,7 +21,6 @@ from supplier_pipeline.core.models import (
     SupplierInput,
     SupplierRunTrace,
 )
-from supplier_pipeline.core.observability import get_tracer
 from supplier_pipeline.core.run_logger import (
     append_agent_trace,
     append_supplier_trace,
@@ -119,7 +117,7 @@ async def _collect_suppliers(
         else (
             req.supplier_connect_limit
             if req.supplier_connect_limit is not None
-            else settings.supplier_connect_default_limit
+            else 25
         )
     )
     collected: list[SupplierInput] = []
@@ -180,22 +178,10 @@ async def _collect_supplier_connect_items(
                     f"contact_id {req.contact_id} not found on supplier {resolved_sup}"
                 )
             return [(sup, c) for c in matched]
-        if isinstance(tenderbase, LocalTenderBaseClient):
-            matched_local = [
-                (sup, c)
-                for sup, c in tenderbase.list_pending_supplier_connect_contacts()
-                if c.contact_id == req.contact_id
-            ]
-            if not matched_local:
-                raise ValueError(f"contact_id {req.contact_id} not found")
-            return matched_local
         raise ValueError(
             f"contact_id {req.contact_id} not found in local scrape logs; "
             "pass sup_id alongside contact_id"
         )
-
-    if isinstance(tenderbase, LocalTenderBaseClient):
-        return tenderbase.list_pending_supplier_connect_contacts()
 
     raise ValueError(
         "sup_id, contact_id, or job_id is required for supplier-connect-only mode "
@@ -251,7 +237,7 @@ async def execute_pipeline_job(
     supplier_connect = (
         run_supplier_connect_for_contacts if supplier_connect_fn is None else supplier_connect_fn
     )
-    effective_dry_run = settings.dry_run if req.dry_run is None else req.dry_run
+    effective_dry_run = bool(req.dry_run)
 
     update_run(
         settings.run_logs_dir,
@@ -269,153 +255,121 @@ async def execute_pipeline_job(
         },
     )
 
-    tracer = get_tracer("supplier_pipeline.worker")
-    with tracer.start_as_current_span(
-        "pipeline.job",
-        attributes={
-            "job.id": job_id,
-            "pipeline.mode": req.resolve_mode(),
-            "pipeline.run_scrape": req.run_scrape,
-            "pipeline.run_supplier_connect": req.run_supplier_connect,
-            "pipeline.dry_run": effective_dry_run,
-        },
-    ) as job_span:
-        try:
-            connect_items: list[tuple[SupplierInput, ContactRecord]] = []
-            pages_fetched = 0
-            suppliers_scraped = 0
-            contacts_saved = 0
+    try:
+        connect_items: list[tuple[SupplierInput, ContactRecord]] = []
+        pages_fetched = 0
+        suppliers_scraped = 0
+        contacts_saved = 0
 
-            if req.run_scrape:
-                if req.sup_id and not req.suppliers:
-                    sup, existing_contacts = await tb.fetch_supplier_with_contacts(req.sup_id)
-                    if sup.is_processed == 0 and not existing_contacts:
-                        suppliers, pages_fetched = [sup], 0
-                    else:
-                        # Skip scraping when already processed or contacts exist (no duplicates).
-                        suppliers, pages_fetched = [], 0
-                        existing_trace = SupplierRunTrace(
-                            sup_id=sup.sup_id,
-                            supplier_name=sup.name,
-                            contacts_kept=len(existing_contacts),
-                            contacts=existing_contacts,
-                        )
-                        append_supplier_trace(settings.run_logs_dir, job_id, existing_trace)
-                        connect_items.extend((sup, c) for c in existing_contacts)
+        if req.run_scrape:
+            if req.sup_id and not req.suppliers:
+                sup, existing_contacts = await tb.fetch_supplier_with_contacts(req.sup_id)
+                if sup.is_processed == 0 and not existing_contacts:
+                    suppliers, pages_fetched = [sup], 0
                 else:
-                    suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
-                loaded_suppliers = (
-                    suppliers
-                    if suppliers
-                    else (
-                        [SupplierInput(sup_id=req.sup_id, name=connect_items[0][0].name)]
-                        if connect_items and req.sup_id
-                        else []
+                    # Skip scraping when already processed or contacts exist (no duplicates).
+                    suppliers, pages_fetched = [], 0
+                    existing_trace = SupplierRunTrace(
+                        sup_id=sup.sup_id,
+                        supplier_name=sup.name,
+                        contacts_kept=len(existing_contacts),
+                        contacts=existing_contacts,
                     )
+                    append_supplier_trace(settings.run_logs_dir, job_id, existing_trace)
+                    connect_items.extend((sup, c) for c in existing_contacts)
+            else:
+                suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
+            loaded_suppliers = (
+                suppliers
+                if suppliers
+                else (
+                    [SupplierInput(sup_id=req.sup_id, name=connect_items[0][0].name)]
+                    if connect_items and req.sup_id
+                    else []
                 )
+            )
+            _emit(
+                on_progress,
+                {
+                    "event": "suppliers_loaded",
+                    "mode": req.resolve_mode(),
+                    "suppliers": [
+                        {"index": idx, "sup_id": s.sup_id, "name": s.name, "stage": "queued"}
+                        for idx, s in enumerate(loaded_suppliers, start=1)
+                    ],
+                },
+            )
+            for supplier in suppliers:
                 _emit(
                     on_progress,
                     {
-                        "event": "suppliers_loaded",
-                        "mode": req.resolve_mode(),
-                        "suppliers": [
-                            {"index": idx, "sup_id": s.sup_id, "name": s.name, "stage": "queued"}
-                            for idx, s in enumerate(loaded_suppliers, start=1)
-                        ],
+                        "event": "scrape_start",
+                        "sup_id": supplier.sup_id,
+                        "name": supplier.name,
                     },
                 )
-                for supplier in suppliers:
-                    _emit(
-                        on_progress,
-                        {
-                            "event": "scrape_start",
-                            "sup_id": supplier.sup_id,
-                            "name": supplier.name,
-                        },
+                agent_trace_entries: list[dict[str, Any]] = []
+                scrape_t0 = time.perf_counter()
+                try:
+                    if scraper_fn is None:
+                        contacts, trace = await scrape_supplier_decision_makers(
+                            supplier,
+                            settings,
+                            agent_trace_out=agent_trace_entries,
+                        )
+                    else:
+                        contacts, trace = await scrape(supplier, settings)
+                except Exception as exc:
+                    contacts = []
+                    trace = SupplierRunTrace(
+                        sup_id=supplier.sup_id,
+                        supplier_name=supplier.name,
+                        error=str(exc),
                     )
-                    agent_trace_entries: list[dict[str, Any]] = []
-                    scrape_t0 = time.perf_counter()
-                    try:
-                        if scraper_fn is None:
-                            contacts, trace = await scrape_supplier_decision_makers(
-                                supplier,
-                                settings,
-                                agent_trace_out=agent_trace_entries,
-                            )
-                        else:
-                            contacts, trace = await scrape(supplier, settings)
-                    except Exception as exc:
-                        contacts = []
-                        trace = SupplierRunTrace(
-                            sup_id=supplier.sup_id,
-                            supplier_name=supplier.name,
-                            error=str(exc),
-                        )
-                    duration_sec = round(time.perf_counter() - scrape_t0, 2)
-                    trace = trace.model_copy(update={"duration_sec": duration_sec})
-                    if agent_trace_entries:
-                        append_agent_trace(
-                            settings.run_logs_dir,
-                            job_id,
-                            llm_model=settings.llm_model,
-                            entry=agent_trace_entries[-1],
-                        )
-                    suppliers_scraped += 1
-
-                    saved_for_supplier: list[ContactRecord] = []
-                    try:
-                        for dm in contacts:
-                            saved = await tb.upsert_supplier_contact(
-                                ContactRecord(
-                                    sup_id=supplier.sup_id,
-                                    contact_person_name=dm.contact_person_name,
-                                    designation=dm.designation,
-                                    email=dm.email,
-                                    linkedin=dm.linkedin,
-                                    phone_no=dm.phone_no,
-                                )
-                            )
-                            contacts_saved += 1
-                            saved_for_supplier.append(saved)
-                            # Keep stored ContactRecord so supplier connect sees prior statuses.
-                            connect_items.append((supplier, saved))
-
-                        if trace.error is None and (
-                            isinstance(tb, LocalTenderBaseClient)
-                            or (supplier.sup_id.isdigit() and int(supplier.sup_id) > 0)
-                        ):
-                            processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
-                            await tb.mark_supplier_processed(supplier.sup_id, processed_code)
-                    except Exception as save_exc:
-                        err_msg = (
-                            f"{trace.error}; {save_exc}" if trace.error else str(save_exc)
-                        )
-                        failed_trace = trace.model_copy(
-                            update={"contacts": saved_for_supplier, "error": err_msg}
-                        )
-                        append_supplier_trace(settings.run_logs_dir, job_id, failed_trace)
-                        update_run(
-                            settings.run_logs_dir,
-                            job_id,
-                            pages_fetched=pages_fetched,
-                            suppliers_scraped=suppliers_scraped,
-                            contacts_saved=contacts_saved,
-                        )
-                        raise
-
-                    trace = trace.model_copy(update={"contacts": saved_for_supplier})
-                    append_supplier_trace(settings.run_logs_dir, job_id, trace)
-                    _emit(
-                        on_progress,
-                        {
-                            "event": "scrape_done",
-                            "sup_id": supplier.sup_id,
-                            "name": supplier.name,
-                            "saved_contacts": len(saved_for_supplier),
-                            "had_error": trace.error is not None,
-                            "run_connect": req.run_supplier_connect,
-                        },
+                duration_sec = round(time.perf_counter() - scrape_t0, 2)
+                trace = trace.model_copy(update={"duration_sec": duration_sec})
+                if agent_trace_entries:
+                    append_agent_trace(
+                        settings.run_logs_dir,
+                        job_id,
+                        llm_model=settings.llm_model,
+                        entry=agent_trace_entries[-1],
                     )
+                suppliers_scraped += 1
+
+                saved_for_supplier: list[ContactRecord] = []
+                try:
+                    for dm in contacts:
+                        saved = await tb.upsert_supplier_contact(
+                            ContactRecord(
+                                sup_id=supplier.sup_id,
+                                contact_person_name=dm.contact_person_name,
+                                designation=dm.designation,
+                                email=dm.email,
+                                linkedin=dm.linkedin,
+                                phone_no=dm.phone_no,
+                            )
+                        )
+                        contacts_saved += 1
+                        saved_for_supplier.append(saved)
+                        # Keep stored ContactRecord so supplier connect sees prior statuses.
+                        connect_items.append((supplier, saved))
+
+                    if (
+                        trace.error is None
+                        and supplier.sup_id.isdigit()
+                        and int(supplier.sup_id) > 0
+                    ):
+                        processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
+                        await tb.mark_supplier_processed(supplier.sup_id, processed_code)
+                except Exception as save_exc:
+                    err_msg = (
+                        f"{trace.error}; {save_exc}" if trace.error else str(save_exc)
+                    )
+                    failed_trace = trace.model_copy(
+                        update={"contacts": saved_for_supplier, "error": err_msg}
+                    )
+                    append_supplier_trace(settings.run_logs_dir, job_id, failed_trace)
                     update_run(
                         settings.run_logs_dir,
                         job_id,
@@ -423,149 +377,154 @@ async def execute_pipeline_job(
                         suppliers_scraped=suppliers_scraped,
                         contacts_saved=contacts_saved,
                     )
-            elif req.run_supplier_connect:
-                connect_items = await _collect_supplier_connect_items(req, tb, settings)
-                seen_sup: dict[str, str] = {}
-                for sup, _ in connect_items:
-                    seen_sup.setdefault(sup.sup_id, sup.name)
+                    raise
+
+                trace = trace.model_copy(update={"contacts": saved_for_supplier})
+                append_supplier_trace(settings.run_logs_dir, job_id, trace)
                 _emit(
                     on_progress,
                     {
-                        "event": "suppliers_loaded",
-                        "mode": "connect",
-                        "suppliers": [
-                            {"index": idx, "sup_id": sid, "name": sname, "stage": "queued"}
-                            for idx, (sid, sname) in enumerate(seen_sup.items(), start=1)
-                        ],
+                        "event": "scrape_done",
+                        "sup_id": supplier.sup_id,
+                        "name": supplier.name,
+                        "saved_contacts": len(saved_for_supplier),
+                        "had_error": trace.error is not None,
+                        "run_connect": req.run_supplier_connect,
                     },
                 )
-
-            if req.run_supplier_connect and connect_items:
-                if supplier_connect_fn is None:
-                    summary = await supplier_connect(
-                        connect_items,
-                        tb,
-                        settings,
-                        dry_run=effective_dry_run,
-                        limit=req.supplier_connect_limit,
-                        on_event=on_progress,
-                    )
-                else:
-                    summary = await supplier_connect(
-                        connect_items,
-                        tb,
-                        settings,
-                        dry_run=effective_dry_run,
-                        limit=req.supplier_connect_limit,
-                    )
-                if req.source_job_id and not effective_dry_run and summary.updated_contacts:
-                    _sync_source_run_contacts(
-                        settings.run_logs_dir,
-                        req.source_job_id,
-                        summary.updated_contacts,
-                    )
-                by_sup: dict[str, list[dict[str, str]]] = defaultdict(list)
-                for res in summary.results:
-                    by_sup[res["sup_id"]].append(res)
-
-                current_run = get_run(settings.run_logs_dir, job_id)
-                assert current_run is not None
-                if current_run.supplier_traces:
-                    updated_traces = [
-                        trace.model_copy(
-                            update={
-                                "supplier_connect_results": by_sup.get(
-                                    trace.sup_id, trace.supplier_connect_results
-                                )
-                            }
-                        )
-                        for trace in current_run.supplier_traces
-                    ]
-                else:
-                    sup_names: dict[str, str] = {}
-                    sup_contacts: dict[str, list[ContactRecord]] = defaultdict(list)
-                    for sup, contact in connect_items:
-                        sup_names.setdefault(sup.sup_id, sup.name)
-                        sup_contacts[sup.sup_id].append(contact)
-                    updated_traces = [
-                        SupplierRunTrace(
-                            sup_id=sup_id,
-                            supplier_name=sup_names[sup_id],
-                            contacts_kept=len(contacts_list),
-                            contacts=contacts_list,
-                            supplier_connect_results=by_sup.get(sup_id, []),
-                        )
-                        for sup_id, contacts_list in sup_contacts.items()
-                    ]
-                final_status = "stopped_rate_limit" if summary.stopped_rate_limit else "completed"
-                _emit(
-                    on_progress,
-                    {
-                        "event": "job_finished",
-                        "job_id": job_id,
-                        "status": final_status,
-                    },
-                )
-                job_span.set_attributes(
-                    {
-                        "job.status": final_status,
-                        "contacts_saved": contacts_saved,
-                        "emails_sent": summary.emails_sent,
-                        "linkedin_sent": summary.linkedin_sent,
-                        "failed_count": summary.failed_count,
-                    }
-                )
-                return update_run(
+                update_run(
                     settings.run_logs_dir,
                     job_id,
-                    status=final_status,
-                    finished_at=utc_now_iso(),
                     pages_fetched=pages_fetched,
                     suppliers_scraped=suppliers_scraped,
                     contacts_saved=contacts_saved,
-                    emails_sent=summary.emails_sent,
-                    linkedin_sent=summary.linkedin_sent,
-                    skipped_count=summary.skipped_count,
-                    failed_count=summary.failed_count,
-                    supplier_traces=updated_traces,
-                    last_error=summary.last_error,
                 )
-
-            job_span.set_attributes(
-                {
-                    "job.status": "completed",
-                    "contacts_saved": contacts_saved,
-                }
-            )
+        elif req.run_supplier_connect:
+            connect_items = await _collect_supplier_connect_items(req, tb, settings)
+            seen_sup: dict[str, str] = {}
+            for sup, _ in connect_items:
+                seen_sup.setdefault(sup.sup_id, sup.name)
             _emit(
                 on_progress,
-                {"event": "job_finished", "job_id": job_id, "status": "completed"},
+                {
+                    "event": "suppliers_loaded",
+                    "mode": "connect",
+                    "suppliers": [
+                        {"index": idx, "sup_id": sid, "name": sname, "stage": "queued"}
+                        for idx, (sid, sname) in enumerate(seen_sup.items(), start=1)
+                    ],
+                },
+            )
+
+        if req.run_supplier_connect and connect_items:
+            if supplier_connect_fn is None:
+                summary = await supplier_connect(
+                    connect_items,
+                    tb,
+                    settings,
+                    dry_run=effective_dry_run,
+                    limit=req.supplier_connect_limit,
+                    on_event=on_progress,
+                )
+            else:
+                summary = await supplier_connect(
+                    connect_items,
+                    tb,
+                    settings,
+                    dry_run=effective_dry_run,
+                    limit=req.supplier_connect_limit,
+                )
+            if req.source_job_id and not effective_dry_run and summary.updated_contacts:
+                _sync_source_run_contacts(
+                    settings.run_logs_dir,
+                    req.source_job_id,
+                    summary.updated_contacts,
+                )
+            by_sup: dict[str, list[dict[str, str]]] = defaultdict(list)
+            for res in summary.results:
+                by_sup[res["sup_id"]].append(res)
+
+            current_run = get_run(settings.run_logs_dir, job_id)
+            assert current_run is not None
+            if current_run.supplier_traces:
+                updated_traces = [
+                    trace.model_copy(
+                        update={
+                            "supplier_connect_results": by_sup.get(
+                                trace.sup_id, trace.supplier_connect_results
+                            )
+                        }
+                    )
+                    for trace in current_run.supplier_traces
+                ]
+            else:
+                sup_names: dict[str, str] = {}
+                sup_contacts: dict[str, list[ContactRecord]] = defaultdict(list)
+                for sup, contact in connect_items:
+                    sup_names.setdefault(sup.sup_id, sup.name)
+                    sup_contacts[sup.sup_id].append(contact)
+                updated_traces = [
+                    SupplierRunTrace(
+                        sup_id=sup_id,
+                        supplier_name=sup_names[sup_id],
+                        contacts_kept=len(contacts_list),
+                        contacts=contacts_list,
+                        supplier_connect_results=by_sup.get(sup_id, []),
+                    )
+                    for sup_id, contacts_list in sup_contacts.items()
+                ]
+            final_status = "stopped_rate_limit" if summary.stopped_rate_limit else "completed"
+            _emit(
+                on_progress,
+                {
+                    "event": "job_finished",
+                    "job_id": job_id,
+                    "status": final_status,
+                },
             )
             return update_run(
                 settings.run_logs_dir,
                 job_id,
-                status="completed",
+                status=final_status,
                 finished_at=utc_now_iso(),
                 pages_fetched=pages_fetched,
                 suppliers_scraped=suppliers_scraped,
                 contacts_saved=contacts_saved,
+                emails_sent=summary.emails_sent,
+                linkedin_sent=summary.linkedin_sent,
+                skipped_count=summary.skipped_count,
+                failed_count=summary.failed_count,
+                supplier_traces=updated_traces,
+                last_error=summary.last_error,
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            job_span.record_exception(exc)
-            job_span.set_attribute("job.status", "failed")
-            _emit(
-                on_progress,
-                {"event": "job_finished", "job_id": job_id, "status": "failed"},
-            )
-            return update_run(
-                settings.run_logs_dir,
-                job_id,
-                status="failed",
-                last_error=str(exc),
-                finished_at=utc_now_iso(),
-            )
+
+        _emit(
+            on_progress,
+            {"event": "job_finished", "job_id": job_id, "status": "completed"},
+        )
+        return update_run(
+            settings.run_logs_dir,
+            job_id,
+            status="completed",
+            finished_at=utc_now_iso(),
+            pages_fetched=pages_fetched,
+            suppliers_scraped=suppliers_scraped,
+            contacts_saved=contacts_saved,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _emit(
+            on_progress,
+            {"event": "job_finished", "job_id": job_id, "status": "failed"},
+        )
+        return update_run(
+            settings.run_logs_dir,
+            job_id,
+            status="failed",
+            last_error=str(exc),
+            finished_at=utc_now_iso(),
+        )
 
 
 class PipelineWorker:

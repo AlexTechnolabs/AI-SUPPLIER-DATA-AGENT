@@ -248,7 +248,7 @@ class FullPipelineRequest(BaseModel):
     dry_run: bool | None = Field(
         default=None,
         description=(
-            "Test flag (defaults to .env DRY_RUN=false). Set true to scrape & save contacts "
+            "Test flag (default: false). Set true to scrape & save contacts "
             "without sending real emails or LinkedIn invites."
         ),
     )
@@ -422,7 +422,7 @@ class SupplierConnectRequest(BaseModel):
     dry_run: bool | None = Field(
         default=None,
         description=(
-            "Test flag (defaults to .env DRY_RUN=false). Set true to simulate supplier connect "
+            "Test flag (default: false). Set true to simulate supplier connect "
             "without sending real emails or LinkedIn invites."
         ),
     )

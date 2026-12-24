@@ -7,7 +7,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from supplier_pipeline.api.routes import create_router
 from supplier_pipeline.core.config import Settings, get_settings
-from supplier_pipeline.core.observability import configure_observability, shutdown_observability
 from supplier_pipeline.pipeline.worker import (
     PipelineWorker,
     ScraperFn,
@@ -26,8 +25,7 @@ Browsers send this header automatically; backend/cron/Postman callers must pass
 1. **`mode: "tenderbase"`** *(or default `"auto"` / `{}`)* — fetches pending unprocessed suppliers
    directly from TenderBase `GET /api/suppliers`.
 2. **`mode: "input"`** — runs only on the manual `suppliers` JSON list provided in the request body.
-   In live TenderBase mode (`TENDERBASE_USE_MOCK=false`), `sup_id` must be the positive integer
-   TenderBase `supplierId` (e.g. `"347287"`).
+   `sup_id` must be the positive integer TenderBase `supplierId` (e.g. `"347287"`).
 """
 
 
@@ -49,14 +47,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        obs_active = configure_observability(cfg)
         worker.start()
         try:
             yield
         finally:
             await worker.stop()
-            if obs_active:
-                shutdown_observability()
 
     fastapi_app = FastAPI(
         title="TenderBase Supplier Connect",

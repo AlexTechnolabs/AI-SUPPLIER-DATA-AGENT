@@ -19,7 +19,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.usage import RunUsage
 
 from supplier_pipeline.agent.filters import filter_decision_makers
-from supplier_pipeline.agent.graph_scraper import run_graph_scraper
 from supplier_pipeline.agent.prompts import DECISION_MAKER_INSTRUCTIONS, build_supplier_prompt
 from supplier_pipeline.agent.tools import (
     ScrapeDeps,
@@ -145,14 +144,6 @@ async def scrape_supplier_decision_makers(
     agent_trace_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[DecisionMakerContact], SupplierRunTrace]:
     """Run Workflow 1 for one supplier and return filtered contacts plus run trace."""
-    if settings.scraper_engine == "graph":
-        return await run_graph_scraper(
-            supplier,
-            settings,
-            model=model,
-            http_client=http_client,
-            agent_trace_out=agent_trace_out,
-        )
     resolved_model = resolve_llm_model(settings) if model is None else model
     own_client = http_client is None
     client = httpx.AsyncClient(timeout=25.0) if own_client else http_client

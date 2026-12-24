@@ -15,3 +15,5 @@ docs/
 *.md
 .env.example
 deploy/
+supplier_pipeline/agent/graph_scraper.py
+scripts/

@@ -1,5 +1,6 @@
-"""Two-step Unipile LinkedIn invite client with 422 rate-limit signaling."""
+"""Unipile client for LinkedIn invites and email sending (POST /api/v1/emails)."""
 
+import json
 import re
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit
@@ -108,6 +109,63 @@ async def send_invite(
             raise LinkedInRateLimitError(f"Unipile invite rate-limited (422): {invite.text}")
         invite.raise_for_status()
         return "sent"
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+def _unipile_email_request_parts(
+    to_email: str,
+    subject: str,
+    body: str,
+    settings: Settings,
+) -> tuple[str, dict[str, str], dict[str, tuple[None, str]]]:
+    if (
+        not settings.unipile_dsn
+        or not settings.unipile_api_key
+        or not settings.unipile_email_account_id
+    ):
+        raise ValueError(
+            "UNIPILE_DSN, UNIPILE_API_KEY, and UNIPILE_EMAIL_ACCOUNT_ID are required "
+            "to send emails"
+        )
+    url = f"{settings.unipile_dsn.rstrip('/')}/api/v1/emails"
+    headers = {
+        "X-API-KEY": settings.unipile_api_key,
+        "Accept": "application/json",
+    }
+    # Pass form fields as (None, value) tuples so httpx encodes multipart/form-data.
+    files: dict[str, tuple[None, str]] = {
+        "account_id": (None, settings.unipile_email_account_id),
+        "subject": (None, subject),
+        "body": (None, body),
+        "to": (None, json.dumps([{"identifier": to_email}])),
+    }
+    return url, headers, files
+
+
+def send_email(to_email: str, subject: str, body: str, settings: Settings) -> None:
+    """Send a plain-text or HTML email via Unipile."""
+    url, headers, files = _unipile_email_request_parts(to_email, subject, body, settings)
+    resp = httpx.post(url, headers=headers, files=files, timeout=20.0)
+    resp.raise_for_status()
+
+
+async def send_email_async(
+    to_email: str,
+    subject: str,
+    body: str,
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> None:
+    """Send a plain-text or HTML email asynchronously via Unipile."""
+    url, headers, files = _unipile_email_request_parts(to_email, subject, body, settings)
+    own_client = http_client is None
+    client = httpx.AsyncClient(timeout=20.0) if own_client else http_client
+    try:
+        resp = await client.post(url, headers=headers, files=files)
+        resp.raise_for_status()
     finally:
         if own_client:
             await client.aclose()

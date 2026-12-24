@@ -126,12 +126,8 @@ _SUPPLIER_CONNECT_EXAMPLES = {
 }
 
 
-def _validate_live_sup_id(cfg: Settings, sup_id: str | None) -> None:
-    if (
-        not cfg.tenderbase_use_mock
-        and sup_id is not None
-        and (not sup_id.isdigit() or int(sup_id) <= 0)
-    ):
+def _validate_live_sup_id(sup_id: str | None) -> None:
+    if sup_id is not None and (not sup_id.isdigit() or int(sup_id) <= 0):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="sup_id must be a positive integer TenderBase supplierId",
@@ -163,7 +159,7 @@ def _enqueue_job(
                 "Wait for active jobs to finish."
             ),
         )
-    effective_dry_run = cfg.dry_run if payload.dry_run is None else payload.dry_run
+    effective_dry_run = bool(payload.dry_run)
     run = create_run(
         cfg.run_logs_dir,
         resolved_mode=payload.resolve_mode(),
@@ -186,11 +182,9 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
 
     @router.get("/health")
     async def health() -> dict[str, object]:
-        """Public health check reporting mock mode, active Gmail transport, and queue depth."""
+        """Public health check reporting service status and queue depth."""
         return {
             "status": "ok",
-            "tenderbase_mock": cfg.tenderbase_use_mock,
-            "gmail_mode": cfg.gmail_mode,
             "queue_depth": worker.queue_depth,
         }
 
@@ -218,12 +212,12 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
 
         - **Two modes**: `tenderbase` (default / `auto` / `{}`) fetches pending suppliers from
           TenderBase; `input` runs on the manual `suppliers` array you provide.
-        - **Default `dry_run`**: `false` (inherits `.env DRY_RUN`). Set `dry_run: true` to test
+        - **Default `dry_run`**: `false`. Set `dry_run: true` to test
           without sending real emails or LinkedIn invites.
         - **Returns `202`**: Poll `GET /status/{job_id}` for progress and final status.
         """
         payload = (FullPipelineRequest() if req is None else req).to_pipeline_request()
-        _validate_live_sup_id(cfg, payload.sup_id)
+        _validate_live_sup_id(payload.sup_id)
         return _enqueue_job(cfg, worker, payload, endpoint="/run-supplier-pipeline")
 
     @router.post(
@@ -246,7 +240,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
           or poll `GET /status/{job_id}` to inspect discovered contacts.
         """
         payload = (ScraperRequest() if req is None else req).to_pipeline_request()
-        _validate_live_sup_id(cfg, payload.sup_id)
+        _validate_live_sup_id(payload.sup_id)
         return _enqueue_job(cfg, worker, payload, endpoint="/run-scraper")
 
     @router.post(
@@ -266,7 +260,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         - **Live TenderBase**: pass `sup_id` (all contacts), `sup_id` + `contact_id` (one
           contact), or `contact_id` alone (resolved from local scrape logs when available).
         - **Optional `job_id`**: supported for local testing or job-scoped supplier connect.
-        - **Default `dry_run`**: `false` (inherits `.env DRY_RUN`). Set `dry_run: true` to simulate
+        - **Default `dry_run`**: `false`. Set `dry_run: true` to simulate
           without sending real messages.
         """
         connect_req = SupplierConnectRequest() if req is None else req
@@ -313,7 +307,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                             f"{connect_req.job_id}"
                         ),
                     )
-        elif not cfg.tenderbase_use_mock:
+        else:
             if connect_req.sup_id is None and connect_req.contact_id is None:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -332,7 +326,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                         ),
                     )
                 connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_id})
-            _validate_live_sup_id(cfg, connect_req.sup_id)
+            _validate_live_sup_id(connect_req.sup_id)
         return _enqueue_job(
             cfg,
             worker,
