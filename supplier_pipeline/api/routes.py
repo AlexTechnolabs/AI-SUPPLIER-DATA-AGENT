@@ -142,6 +142,8 @@ def _enqueue_job(
     cfg: Settings,
     worker: PipelineWorker,
     payload: PipelineRequest,
+    *,
+    endpoint: str = "",
 ) -> JobAcceptedResponse:
     # Reject duplicates and full-queue spam before writing any run log file.
     duplicate_job_id = worker.find_in_flight_duplicate(payload)
@@ -167,6 +169,7 @@ def _enqueue_job(
         resolved_mode=payload.resolve_mode(),
         dry_run=effective_dry_run,
         llm_model=cfg.llm_model,
+        endpoint=endpoint,
     )
     worker.enqueue(run.job_id, payload)
     return JobAcceptedResponse(
@@ -221,7 +224,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         """
         payload = (FullPipelineRequest() if req is None else req).to_pipeline_request()
         _validate_live_sup_id(cfg, payload.sup_id)
-        return _enqueue_job(cfg, worker, payload)
+        return _enqueue_job(cfg, worker, payload, endpoint="/run-supplier-pipeline")
 
     @router.post(
         "/run-scraper",
@@ -244,7 +247,7 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         """
         payload = (ScraperRequest() if req is None else req).to_pipeline_request()
         _validate_live_sup_id(cfg, payload.sup_id)
-        return _enqueue_job(cfg, worker, payload)
+        return _enqueue_job(cfg, worker, payload, endpoint="/run-scraper")
 
     @router.post(
         "/run-supplier-connect",
@@ -330,7 +333,12 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                     )
                 connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_id})
             _validate_live_sup_id(cfg, connect_req.sup_id)
-        return _enqueue_job(cfg, worker, connect_req.to_pipeline_request())
+        return _enqueue_job(
+            cfg,
+            worker,
+            connect_req.to_pipeline_request(),
+            endpoint="/run-supplier-connect",
+        )
 
     @router.get(
         "/status/{job_id}",

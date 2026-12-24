@@ -495,6 +495,7 @@ class JobStatusResponse(BaseModel):
     """Full per-run status and telemetry document served by `GET /status/{job_id}`."""
 
     job_id: str
+    endpoint: str = ""
     status: JobStatus
     resolved_mode: ResolvedMode
     dry_run: bool = False

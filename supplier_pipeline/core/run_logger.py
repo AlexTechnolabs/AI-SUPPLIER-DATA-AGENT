@@ -17,6 +17,7 @@ from supplier_pipeline.core.models import (
 
 # Restrict job_id to 32 lowercase hex chars so GET /status/{job_id} cannot traverse paths.
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_JOBS_INDEX_ENTRIES = 500
 
 
 def utc_now_iso() -> str:
@@ -41,6 +42,52 @@ def _agent_trace_path(logs_dir: Path, job_id: str) -> Path:
     return logs_dir.parent / "agent_traces" / f"{job_id}.json"
 
 
+def _jobs_index_path(logs_dir: Path) -> Path:
+    return logs_dir.parent / "jobs_index.json"
+
+
+def _upsert_jobs_index(logs_dir: Path, run: JobStatusResponse) -> None:
+    index_path = _jobs_index_path(logs_dir)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    jobs: list[dict[str, Any]] = []
+    if index_path.exists():
+        try:
+            raw = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("jobs"), list):
+                jobs = [item for item in raw["jobs"] if isinstance(item, dict)]
+        except (OSError, json.JSONDecodeError):
+            jobs = []
+
+    trace_path = _agent_trace_path(logs_dir, run.job_id)
+    entry: dict[str, Any] = {
+        "job_id": run.job_id,
+        "endpoint": run.endpoint,
+        "status": run.status,
+        "resolved_mode": run.resolved_mode,
+        "dry_run": run.dry_run,
+        "created_at": run.created_at,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "suppliers_scraped": run.suppliers_scraped,
+        "contacts_saved": run.contacts_saved,
+        "emails_sent": run.emails_sent,
+        "linkedin_sent": run.linkedin_sent,
+        "skipped_count": run.skipped_count,
+        "failed_count": run.failed_count,
+        "total_tokens": run.total_usage.total_tokens,
+        "last_error": run.last_error,
+        "run_file": f"runs/{run.job_id}.json",
+        "trace_file": f"agent_traces/{run.job_id}.json" if trace_path.exists() else None,
+    }
+    remaining = [item for item in jobs if item.get("job_id") != run.job_id]
+    remaining.append(entry)
+    remaining.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    doc = {"updated_at": utc_now_iso(), "jobs": remaining[:_MAX_JOBS_INDEX_ENTRIES]}
+    tmp_path = index_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    os.replace(tmp_path, index_path)
+
+
 def _write_run(logs_dir: Path, run: JobStatusResponse) -> None:
     # Write to a sibling temp file then atomically replace so readers never observe partial JSON.
     target = _job_path(logs_dir, run.job_id)
@@ -48,6 +95,7 @@ def _write_run(logs_dir: Path, run: JobStatusResponse) -> None:
     tmp_path = target.with_suffix(".json.tmp")
     tmp_path.write_text(run.model_dump_json(indent=2), encoding="utf-8")
     os.replace(tmp_path, target)
+    _upsert_jobs_index(logs_dir, run)
 
 
 def create_run(
@@ -57,11 +105,13 @@ def create_run(
     dry_run: bool,
     llm_model: str,
     job_id: str | None = None,
+    endpoint: str = "",
 ) -> JobStatusResponse:
     """Initialize and atomically persist a new queued run log."""
     resolved_id = new_job_id() if job_id is None else job_id
     run = JobStatusResponse(
         job_id=resolved_id,
+        endpoint=endpoint,
         status="queued",
         resolved_mode=resolved_mode,
         dry_run=dry_run,
@@ -168,5 +218,9 @@ def append_agent_trace(
     tmp_path = target.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(doc, indent=2, default=str), encoding="utf-8")
     os.replace(tmp_path, target)
+    if _job_path(logs_dir, job_id).exists():
+        run = get_run(logs_dir, job_id)
+        if run is not None:
+            _upsert_jobs_index(logs_dir, run)
     return target
 
