@@ -9,16 +9,30 @@ JobStatus = Literal["queued", "running", "completed", "stopped_rate_limit", "fai
 ResolvedMode = Literal["tenderbase", "input"]
 
 
+def _coerce_optional_sup_id(value: object) -> object:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
 class SupplierInput(BaseModel):
     """Supplier metadata from TenderBase Supplier List API or direct JSON request."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     sup_id: str = Field(
         default="",
+        validation_alias=AliasChoices("sup_id", "supplierId"),
         description=(
-            "TenderBase positive integer supplierId (e.g. '347287') in live mode; "
+            "TenderBase positive integer supplierId (e.g. '347287' or 347287) in live mode; "
             "optional in local mock mode."
         ),
     )
+
+    @field_validator("sup_id", mode="before")
+    @classmethod
+    def _coerce_sup_id(cls, value: object) -> object:
+        return _coerce_optional_sup_id(value)
     name: str = Field(
         min_length=1,
         description="Official company or supplier name to research.",
@@ -108,12 +122,6 @@ class SupplierConnectTemplate(BaseModel):
     email_subject: str
     email_body: str
     linkedin_message: str
-
-
-def _coerce_optional_sup_id(value: object) -> object:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return str(value)
-    return value
 
 
 def _validate_input_mode_targets(
@@ -280,7 +288,7 @@ class ScraperRequest(BaseModel):
         populate_by_name=True,
         json_schema_extra={
             "examples": [
-                {"mode": "tenderbase", "max_pages": 1, "limit": 25},
+                {"mode": "tenderbase", "max_pages": 1, "supplier_limit": 25},
                 {"sup_id": "347287"},
                 {
                     "mode": "input",
@@ -327,10 +335,11 @@ class ScraperRequest(BaseModel):
             "Max pages (1-50) to fetch from TenderBase GET /api/suppliers in 'tenderbase' mode."
         ),
     )
-    limit: int = Field(
+    supplier_limit: int = Field(
         default=25,
         ge=1,
         le=50,
+        validation_alias=AliasChoices("supplier_limit", "limit"),
         description=(
             "Max suppliers (1-50) to fetch & scrape from TenderBase "
             "(controls GET /api/suppliers perPage)."
@@ -355,10 +364,10 @@ class ScraperRequest(BaseModel):
             mode=self.mode,
             suppliers=self.suppliers,
             max_pages=self.max_pages,
-            supplier_limit=self.limit,
+            supplier_limit=self.supplier_limit,
             run_scrape=True,
             run_supplier_connect=False,
-            supplier_connect_limit=self.limit,
+            supplier_connect_limit=self.supplier_limit,
             sup_id=self.sup_id,
         )
 

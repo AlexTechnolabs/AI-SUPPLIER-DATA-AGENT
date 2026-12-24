@@ -65,7 +65,7 @@ _SCRAPER_EXAMPLES = {
             "Pulls pending suppliers from TenderBase API and saves discovered contacts "
             "(no supplier connect messages sent)."
         ),
-        "value": {"mode": "tenderbase", "max_pages": 1, "limit": 25},
+        "value": {"mode": "tenderbase", "max_pages": 1, "supplier_limit": 25},
     },
     "by_supplier_id": {
         "summary": "Option 2: Single Supplier ID (Scrape If Unprocessed)",
