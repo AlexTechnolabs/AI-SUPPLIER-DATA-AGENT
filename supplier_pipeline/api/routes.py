@@ -99,8 +99,24 @@ _SUPPLIER_CONNECT_EXAMPLES = {
         ),
         "value": {"sup_id": "347287"},
     },
+    "by_multiple_supplier_ids": {
+        "summary": "Option 2: Multiple Supplier IDs",
+        "description": (
+            "Fetches each supplier via GET /api/supplier/{supplierId} and connects all pending "
+            "contacts sequentially in one job."
+        ),
+        "value": {"sup_id": ["347287", "347288"]},
+    },
+    "by_supplier_and_contact_ids": {
+        "summary": "Option 3: Supplier ID(s) + Contact ID(s)",
+        "description": (
+            "Fetches GET /api/supplier/{supplierId} and sends supplier connect only to the "
+            "selected contact_id values."
+        ),
+        "value": {"sup_id": "347287", "contact_id": [1, 2]},
+    },
     "by_supplier_and_contact_id": {
-        "summary": "Option 2: By Supplier ID + Contact ID",
+        "summary": "Option 4: By Supplier ID + Single Contact ID",
         "description": (
             "Fetches GET /api/supplier/{supplierId} and sends supplier connect only to the "
             "matching contactId."
@@ -108,7 +124,7 @@ _SUPPLIER_CONNECT_EXAMPLES = {
         "value": {"sup_id": "347287", "contact_id": 42},
     },
     "by_contact_id_only": {
-        "summary": "Option 3: By Contact ID Only",
+        "summary": "Option 5: By Contact ID Only",
         "description": (
             "Resolves sup_id from local scrape logs for contact_id, then fetches live contact "
             "data via GET /api/supplier/{sup_id}."
@@ -116,7 +132,7 @@ _SUPPLIER_CONNECT_EXAMPLES = {
         "value": {"contact_id": 42},
     },
     "by_scrape_job_id": {
-        "summary": "Option 4: By Scrape Job ID (Local / Job-Scoped)",
+        "summary": "Option 6: By Scrape Job ID (Local / Job-Scoped)",
         "description": (
             "Sends email + LinkedIn sequentially for all pending contacts in the given "
             "scrape job_id."
@@ -264,6 +280,8 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
           without sending real messages.
         """
         connect_req = SupplierConnectRequest() if req is None else req
+        target_sup_ids = connect_req.effective_sup_ids()
+        target_contact_ids = connect_req.effective_contact_ids()
         if connect_req.job_id is not None:
             try:
                 source_run = get_run(cfg.run_logs_dir, connect_req.job_id)
@@ -277,56 +295,56 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Source scrape job not found",
                 )
-            if connect_req.sup_id is not None:
+            for sid in target_sup_ids:
                 has_sup = any(
-                    trace.sup_id == connect_req.sup_id
-                    or any(c.sup_id == connect_req.sup_id for c in trace.contacts)
+                    trace.sup_id == sid or any(c.sup_id == sid for c in trace.contacts)
                     for trace in source_run.supplier_traces
                 )
                 if not has_sup:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
-                        detail=(
-                            f"sup_id '{connect_req.sup_id}' not found in job {connect_req.job_id}"
-                        ),
+                        detail=f"sup_id '{sid}' not found in job {connect_req.job_id}",
                     )
-            if connect_req.contact_id is not None:
+            target_sup_set = set(target_sup_ids)
+            for cid in target_contact_ids:
                 has_contact = any(
-                    c.contact_id == connect_req.contact_id
+                    c.contact_id == cid
                     for trace in source_run.supplier_traces
                     for c in trace.contacts
-                    if connect_req.sup_id is None
-                    or trace.sup_id == connect_req.sup_id
-                    or c.sup_id == connect_req.sup_id
+                    if not target_sup_set
+                    or trace.sup_id in target_sup_set
+                    or c.sup_id in target_sup_set
                 )
                 if not has_contact:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=(
-                            f"contact_id {connect_req.contact_id} not found in job "
-                            f"{connect_req.job_id}"
+                            f"contact_id {cid} not found in job {connect_req.job_id}"
                         ),
                     )
         else:
-            if connect_req.sup_id is None and connect_req.contact_id is None:
+            if not target_sup_ids and not target_contact_ids:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Provide sup_id, contact_id, or job_id for POST /run-supplier-connect.",
                 )
-            if connect_req.sup_id is None and connect_req.contact_id is not None:
-                resolved_sup_id = find_sup_id_by_contact_id(
-                    cfg.run_logs_dir, connect_req.contact_id
-                )
-                if resolved_sup_id is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=(
-                            f"contact_id {connect_req.contact_id} not found in local scrape "
-                            "logs; pass sup_id alongside contact_id."
-                        ),
-                    )
-                connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_id})
-            _validate_live_sup_id(connect_req.sup_id)
+            if not target_sup_ids and target_contact_ids:
+                resolved_sup_ids: list[str] = []
+                for cid in target_contact_ids:
+                    resolved = find_sup_id_by_contact_id(cfg.run_logs_dir, cid)
+                    if resolved is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_404_NOT_FOUND,
+                            detail=(
+                                f"contact_id {cid} not found in local scrape logs; "
+                                "pass sup_id alongside contact_id."
+                            ),
+                        )
+                    if resolved not in resolved_sup_ids:
+                        resolved_sup_ids.append(resolved)
+                connect_req = connect_req.model_copy(update={"sup_id": resolved_sup_ids})
+            for sid in connect_req.effective_sup_ids():
+                _validate_live_sup_id(sid)
         return _enqueue_job(
             cfg,
             worker,

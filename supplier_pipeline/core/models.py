@@ -15,6 +15,68 @@ def _coerce_optional_sup_id(value: object) -> object:
     return value
 
 
+def _coerce_optional_sup_ids(value: object) -> object:
+    if value is None or not isinstance(value, list):
+        return value
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        coerced = _coerce_optional_sup_id(item)
+        if not isinstance(coerced, str):
+            return value
+        text = coerced.strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned or None
+
+
+def _dedup_positive_int_ids(value: object) -> object:
+    if value is None or not isinstance(value, list):
+        return value
+    cleaned: list[int] = []
+    seen: set[int] = set()
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise ValueError("contact_id entries must be positive integers")
+        if item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned or None
+
+
+def _merge_str_ids(single: str | None, many: list[str] | None) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in [*([] if single is None else [single]), *(many or [])]:
+        text = raw.strip()
+        if text and text not in seen:
+            seen.add(text)
+            merged.append(text)
+    return merged
+
+
+def _coerce_sup_id_or_list(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return _coerce_optional_sup_ids(value)
+    coerced = _coerce_optional_sup_id(value)
+    if isinstance(coerced, str):
+        return coerced.strip() or None
+    return value
+
+
+def _coerce_contact_id_or_list(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return _dedup_positive_int_ids(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("contact_id must be a positive integer or list of positive integers")
+    return value
+
+
 class SupplierInput(BaseModel):
     """Supplier metadata from TenderBase Supplier List API or direct JSON request."""
 
@@ -146,7 +208,18 @@ class PipelineRequest(BaseModel):
     dry_run: bool | None = None
     source_job_id: str | None = None
     sup_id: str | None = None
+    sup_ids: list[str] | None = None
     contact_id: int | None = Field(default=None, ge=1)
+    contact_ids: list[int] | None = None
+
+    def effective_sup_ids(self) -> list[str]:
+        """Return deduplicated supplier IDs combining sup_id and sup_ids in order."""
+        return _merge_str_ids(self.sup_id, self.sup_ids)
+
+    def effective_contact_ids(self) -> list[int]:
+        """Return deduplicated contact IDs combining contact_id and contact_ids in order."""
+        single = [] if self.contact_id is None else [self.contact_id]
+        return list(dict.fromkeys([*single, *(self.contact_ids or [])]))
 
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "PipelineRequest":
@@ -163,7 +236,9 @@ class PipelineRequest(BaseModel):
             or self.suppliers
             or self.source_job_id
             or self.sup_id
+            or self.sup_ids
             or self.contact_id
+            or self.contact_ids
         ):
             return "input"
         return "tenderbase"
@@ -386,21 +461,22 @@ class SupplierConnectRequest(BaseModel):
         },
     )
 
-    sup_id: str | None = Field(
+    sup_id: str | list[str] | None = Field(
         default=None,
         validation_alias=AliasChoices("sup_id", "supplierId"),
         description=(
-            "TenderBase supplierId (e.g. '347287' or 347287): fetches live contacts via "
-            "GET /api/supplier/{supplierId} and sends supplier connect messages (no job_id needed)."
+            "TenderBase supplierId as a single ID (e.g. '347287' or 347287) or a list of IDs "
+            "(e.g. ['347287', '347288']): fetches live contacts via "
+            "GET /api/supplier/{supplierId} and sends supplier connect messages sequentially."
         ),
     )
-    contact_id: int | None = Field(
+    contact_id: int | list[int] | None = Field(
         default=None,
-        ge=1,
         validation_alias=AliasChoices("contact_id", "contactId"),
         description=(
-            "Optional TenderBase contactId (e.g. 42) to message one contact. Best paired "
-            "with sup_id; if sent alone, sup_id is resolved from local scrape logs when available."
+            "Optional TenderBase contactId as a single ID (e.g. 42) or a list of IDs "
+            "(e.g. [1, 2]). Best paired with sup_id; if sent alone, sup_id is resolved from "
+            "local scrape logs when available."
         ),
     )
     job_id: str | None = Field(
@@ -430,18 +506,37 @@ class SupplierConnectRequest(BaseModel):
     @field_validator("sup_id", mode="before")
     @classmethod
     def _coerce_sup_id(cls, value: object) -> object:
-        return _coerce_optional_sup_id(value)
+        return _coerce_sup_id_or_list(value)
+
+    @field_validator("contact_id", mode="before")
+    @classmethod
+    def _coerce_contact_id(cls, value: object) -> object:
+        return _coerce_contact_id_or_list(value)
+
+    def effective_sup_ids(self) -> list[str]:
+        """Return deduplicated supplier IDs from scalar or list sup_id in order."""
+        if isinstance(self.sup_id, list):
+            return _merge_str_ids(None, self.sup_id)
+        return _merge_str_ids(self.sup_id, None)
+
+    def effective_contact_ids(self) -> list[int]:
+        """Return deduplicated contact IDs from scalar or list contact_id in order."""
+        if isinstance(self.contact_id, list):
+            return list(dict.fromkeys(self.contact_id))
+        return [] if self.contact_id is None else [self.contact_id]
 
     @model_validator(mode="after")
     def _normalize_ids(self) -> "SupplierConnectRequest":
         if self.job_id is not None:
             self.job_id = self.job_id.strip() or None
-        if self.sup_id is not None:
+        if isinstance(self.sup_id, str):
             self.sup_id = self.sup_id.strip() or None
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
         """Convert to a supplier-connect-only PipelineRequest."""
+        sups = self.effective_sup_ids()
+        contacts = self.effective_contact_ids()
         return PipelineRequest(
             mode="auto",
             run_scrape=False,
@@ -449,8 +544,10 @@ class SupplierConnectRequest(BaseModel):
             supplier_connect_limit=self.supplier_connect_limit,
             dry_run=self.dry_run,
             source_job_id=self.job_id,
-            sup_id=self.sup_id,
-            contact_id=self.contact_id,
+            sup_id=sups[0] if len(sups) == 1 else None,
+            sup_ids=sups or None,
+            contact_id=contacts[0] if len(contacts) == 1 else None,
+            contact_ids=contacts or None,
         )
 
 

@@ -54,10 +54,12 @@ def _job_mode_label(req: PipelineRequest) -> str:
 def _request_signature(req: PipelineRequest) -> tuple[Any, ...]:
     """Return a normalized deduplication key for anti-spam in-flight job checks."""
     label = _job_mode_label(req)
+    target_sups = tuple(sorted(req.effective_sup_ids()))
+    target_contacts = tuple(sorted(req.effective_contact_ids()))
     if req.source_job_id:
-        return ("job", label, req.source_job_id, req.sup_id or "", req.contact_id or 0)
-    if req.sup_id or req.contact_id:
-        return ("target", label, req.sup_id or "", req.contact_id or 0)
+        return ("job", label, req.source_job_id, target_sups, target_contacts)
+    if target_sups or target_contacts:
+        return ("target", label, target_sups, target_contacts)
     if req.suppliers:
         targets = tuple(
             sorted((s.sup_id.strip() or s.name.strip().lower()) for s in req.suppliers)
@@ -143,6 +145,11 @@ async def _collect_supplier_connect_items(
     tenderbase: TenderBaseClient,
     settings: Settings,
 ) -> list[tuple[SupplierInput, ContactRecord]]:
+    target_sup_ids = req.effective_sup_ids()
+    target_sup_set = set(target_sup_ids)
+    target_contact_ids = req.effective_contact_ids()
+    target_contact_set = set(target_contact_ids)
+
     if req.source_job_id:
         source_run = get_run(settings.run_logs_dir, req.source_job_id)
         if source_run is None:
@@ -151,41 +158,47 @@ async def _collect_supplier_connect_items(
         for trace in source_run.supplier_traces:
             sup = SupplierInput(sup_id=trace.sup_id, name=trace.supplier_name)
             for contact in trace.contacts:
-                if req.sup_id and trace.sup_id != req.sup_id and contact.sup_id != req.sup_id:
+                if (
+                    target_sup_set
+                    and trace.sup_id not in target_sup_set
+                    and contact.sup_id not in target_sup_set
+                ):
                     continue
-                if req.contact_id is not None and contact.contact_id != req.contact_id:
+                if target_contact_set and contact.contact_id not in target_contact_set:
                     continue
                 items.append((sup, contact))
         return items
 
-    if req.sup_id:
-        sup, contacts = await tenderbase.fetch_supplier_with_contacts(req.sup_id)
-        if req.contact_id is not None:
-            contacts = [c for c in contacts if c.contact_id == req.contact_id]
-            if not contacts:
+    resolved_sup_ids = list(target_sup_ids)
+    if not resolved_sup_ids and target_contact_ids:
+        for cid in target_contact_ids:
+            resolved_sup = find_sup_id_by_contact_id(settings.run_logs_dir, cid)
+            if not resolved_sup:
                 raise ValueError(
-                    f"contact_id {req.contact_id} not found on supplier {req.sup_id}"
+                    f"contact_id {cid} not found in local scrape logs; "
+                    "pass sup_id or sup_ids alongside contact_id/contact_ids"
                 )
-        return [(sup, c) for c in contacts]
+            if resolved_sup not in resolved_sup_ids:
+                resolved_sup_ids.append(resolved_sup)
 
-    if req.contact_id is not None:
-        resolved_sup = find_sup_id_by_contact_id(settings.run_logs_dir, req.contact_id)
-        if resolved_sup:
-            sup, contacts = await tenderbase.fetch_supplier_with_contacts(resolved_sup)
-            matched = [c for c in contacts if c.contact_id == req.contact_id]
-            if not matched:
+    if resolved_sup_ids:
+        items = []
+        for sid in resolved_sup_ids:
+            sup, contacts = await tenderbase.fetch_supplier_with_contacts(sid)
+            items.extend((sup, c) for c in contacts)
+        if target_contact_set:
+            items = [(sup, c) for sup, c in items if c.contact_id in target_contact_set]
+            found_ids = {c.contact_id for _, c in items}
+            missing = [cid for cid in target_contact_ids if cid not in found_ids]
+            if missing:
                 raise ValueError(
-                    f"contact_id {req.contact_id} not found on supplier {resolved_sup}"
+                    f"contact_id(s) {missing} not found on supplier(s) {resolved_sup_ids}"
                 )
-            return [(sup, c) for c in matched]
-        raise ValueError(
-            f"contact_id {req.contact_id} not found in local scrape logs; "
-            "pass sup_id alongside contact_id"
-        )
+        return items
 
     raise ValueError(
-        "sup_id, contact_id, or job_id is required for supplier-connect-only mode "
-        "with live TenderBase API"
+        "sup_id/sup_ids, contact_id/contact_ids, or job_id is required for "
+        "supplier-connect-only mode with live TenderBase API"
     )
 
 
