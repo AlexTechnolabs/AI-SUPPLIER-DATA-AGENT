@@ -202,7 +202,7 @@ async def scrape_supplier_decision_makers(
             assert agent_run.result is not None
             raw_contacts = agent_run.result.output.contacts
         except (UsageLimitExceeded, ModelAPIError, UnexpectedModelBehavior) as exc:
-            if not deps.evidence:
+            if not deps.evidence or getattr(exc, "status_code", None) == 402:
                 error_text = str(exc)
             else:
                 fallback_used = True

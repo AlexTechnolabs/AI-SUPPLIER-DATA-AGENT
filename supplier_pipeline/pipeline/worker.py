@@ -47,6 +47,18 @@ _MAX_LIVE_EVENTS = 40
 logger = logging.getLogger(__name__)
 
 
+def _is_llm_credit_error(error: str | None) -> bool:
+    """Return True when the LLM provider rejects requests with HTTP 402 (credits/budget)."""
+    if not error:
+        return False
+    lowered = error.lower()
+    return (
+        "status_code: 402" in lowered
+        or "in_flight_budget_exhausted" in lowered
+        or "insufficient credits" in lowered
+    )
+
+
 def _build_scrape_log(run: JobStatusResponse, trace: SupplierRunTrace) -> dict[str, Any]:
     """Map run metadata and a supplier trace to TenderBase's Endpoint 22 scrapeLog payload."""
     return {
@@ -301,6 +313,7 @@ async def execute_pipeline_job(
         pages_fetched = 0
         suppliers_scraped = 0
         contacts_saved = 0
+        llm_halt_error: str | None = None
 
         if req.run_scrape:
             if req.sup_id and not req.suppliers:
@@ -456,6 +469,9 @@ async def execute_pipeline_job(
                     suppliers_scraped=suppliers_scraped,
                     contacts_saved=contacts_saved,
                 )
+                if _is_llm_credit_error(trace.error):
+                    llm_halt_error = trace.error
+                    break
         elif req.run_supplier_connect:
             connect_items = await _collect_supplier_connect_items(req, tb, settings)
             seen_sup: dict[str, str] = {}
@@ -471,6 +487,22 @@ async def execute_pipeline_job(
                         for idx, (sid, sname) in enumerate(seen_sup.items(), start=1)
                     ],
                 },
+            )
+
+        if llm_halt_error is not None:
+            _emit(
+                on_progress,
+                {"event": "job_finished", "job_id": job_id, "status": "failed"},
+            )
+            return update_run(
+                settings.run_logs_dir,
+                job_id,
+                status="failed",
+                last_error=llm_halt_error,
+                finished_at=utc_now_iso(),
+                pages_fetched=pages_fetched,
+                suppliers_scraped=suppliers_scraped,
+                contacts_saved=contacts_saved,
             )
 
         if req.run_supplier_connect and connect_items:
