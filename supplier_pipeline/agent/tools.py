@@ -523,6 +523,24 @@ _PLACE_NAME_STOPWORDS = frozenset(
 )
 
 
+class SerperFatalError(RuntimeError):
+    """Raised when Serper rejects requests due to invalid key (401/403) or exhausted credits."""
+
+
+def _serper_fatal_message(resp: httpx.Response) -> str | None:
+    """Return fatal Serper error text for auth (401/403) or exhausted credits, else None."""
+    code = resp.status_code
+    body = (resp.text or "").strip()
+    lowered = body.lower()
+    if code in {401, 403}:
+        return f"Serper fatal error (HTTP {code}): {body[:200] or 'Unauthorized'}"
+    if code in {400, 402} and (
+        "not enough credits" in lowered or "insufficient credits" in lowered
+    ):
+        return f"Serper fatal error (HTTP {code}): {body[:200]}"
+    return None
+
+
 def _place_name_tokens(name: str) -> set[str]:
     """Return meaningful lowercase tokens from a supplier name for /places matching."""
     return {
@@ -551,6 +569,9 @@ async def google_places_serper(
             json={"q": normalized, "num": deps.settings.serper_num_results},
             headers=headers,
         )
+        fatal_msg = _serper_fatal_message(resp)
+        if fatal_msg is not None:
+            raise SerperFatalError(fatal_msg)
         resp.raise_for_status()
         payload = resp.json()
     except (httpx.HTTPError, ValueError):
@@ -655,6 +676,12 @@ async def google_search_serper(deps: ScrapeDeps, query: str) -> str:
             json={"q": normalized, "num": deps.settings.serper_num_results},
             headers=headers,
         )
+        fatal_msg = _serper_fatal_message(resp)
+        if fatal_msg is not None:
+            deps.serper_credits_used = max(0, deps.serper_credits_used - 1)
+            if normalized in deps.queries_run:
+                deps.queries_run.remove(normalized)
+            raise SerperFatalError(fatal_msg)
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         deps.serper_credits_used = max(0, deps.serper_credits_used - 1)

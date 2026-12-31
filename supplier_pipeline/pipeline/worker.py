@@ -47,8 +47,8 @@ _MAX_LIVE_EVENTS = 40
 logger = logging.getLogger(__name__)
 
 
-def _is_fatal_llm_error(error: str | None) -> bool:
-    """Return True on fatal LLM auth/billing errors (401/402/403) that will fail every supplier."""
+def _is_fatal_scrape_error(error: str | None) -> bool:
+    """Return True on fatal LLM/Serper auth or billing errors that will fail every supplier."""
     if not error:
         return False
     lowered = error.lower()
@@ -62,6 +62,7 @@ def _is_fatal_llm_error(error: str | None) -> bool:
             "insufficient credits",
             "invalid api key",
             "key expired",
+            "serper fatal error",
         )
     )
 
@@ -476,7 +477,7 @@ async def execute_pipeline_job(
                     suppliers_scraped=suppliers_scraped,
                     contacts_saved=contacts_saved,
                 )
-                if _is_fatal_llm_error(trace.error):
+                if _is_fatal_scrape_error(trace.error):
                     llm_halt_error = trace.error
                     break
         elif req.run_supplier_connect:

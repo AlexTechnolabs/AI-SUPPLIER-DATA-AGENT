@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # LLM (Workflow 1 only — OpenRouter)
     llm_model: str = "openrouter:openai/gpt-4o-mini"
     openrouter_api_key: str = ""
+    llm_max_tokens: int = Field(default=4096, ge=256)
 
     # Search & scraping (Workflow 1)
     serper_api_key: str = ""

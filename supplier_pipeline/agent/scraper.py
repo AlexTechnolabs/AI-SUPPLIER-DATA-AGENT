@@ -16,6 +16,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 
 from supplier_pipeline.agent.filters import filter_decision_makers
@@ -145,6 +146,7 @@ async def scrape_supplier_decision_makers(
 ) -> tuple[list[DecisionMakerContact], SupplierRunTrace]:
     """Run Workflow 1 for one supplier and return filtered contacts plus run trace."""
     resolved_model = resolve_llm_model(settings) if model is None else model
+    model_settings = ModelSettings(max_tokens=settings.llm_max_tokens)
     own_client = http_client is None
     client = httpx.AsyncClient(timeout=25.0) if own_client else http_client
     deps = ScrapeDeps(settings=settings, http_client=client)
@@ -188,6 +190,7 @@ async def scrape_supplier_decision_makers(
                 user_prompt,
                 deps=deps,
                 model=resolved_model,
+                model_settings=model_settings,
                 usage=run_usage,
                 usage_limits=UsageLimits(
                     request_limit=settings.scraper_request_limit,
@@ -219,6 +222,7 @@ async def scrape_supplier_decision_makers(
                     fallback = await _evidence_extractor_agent.run(
                         evidence_prompt,
                         model=resolved_model,
+                        model_settings=model_settings,
                         usage=fallback_usage,
                         usage_limits=UsageLimits(
                             request_limit=settings.scraper_fallback_request_limit
