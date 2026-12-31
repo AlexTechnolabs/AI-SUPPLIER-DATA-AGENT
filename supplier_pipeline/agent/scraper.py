@@ -202,7 +202,11 @@ async def scrape_supplier_decision_makers(
             assert agent_run.result is not None
             raw_contacts = agent_run.result.output.contacts
         except (UsageLimitExceeded, ModelAPIError, UnexpectedModelBehavior) as exc:
-            if not deps.evidence or getattr(exc, "status_code", None) == 402:
+            if (
+                not deps.evidence
+                or (not deps.queries_run and not deps.urls_scraped)
+                or getattr(exc, "status_code", None) in {401, 402, 403}
+            ):
                 error_text = str(exc)
             else:
                 fallback_used = True
@@ -223,6 +227,9 @@ async def scrape_supplier_decision_makers(
                     fallback_messages = list(fallback.all_messages())
                     raw_contacts = fallback.output.contacts
                     run_usage.incr(fallback_usage)
+                    # Keep error_text if primary hit a provider error and fallback found nobody.
+                    if not raw_contacts and isinstance(exc, ModelAPIError):
+                        error_text = str(exc)
                 except Exception as fb_exc:
                     error_text = f"{exc}; fallback failed: {fb_exc}"
         except Exception as exc:
@@ -252,6 +259,10 @@ async def scrape_supplier_decision_makers(
     finally:
         if own_client:
             await client.aclose()
+
+    # Never allow isProcessed=2 when the agent returned [] without running a search or scrape.
+    if error_text is None and not raw_contacts and not deps.queries_run and not deps.urls_scraped:
+        error_text = "Agent returned 0 contacts without running any search or scrape"
 
     if error_text is None:
         kept, filtered_hr, filtered_generic_email = filter_decision_makers(raw_contacts)

@@ -47,15 +47,22 @@ _MAX_LIVE_EVENTS = 40
 logger = logging.getLogger(__name__)
 
 
-def _is_llm_credit_error(error: str | None) -> bool:
-    """Return True when the LLM provider rejects requests with HTTP 402 (credits/budget)."""
+def _is_fatal_llm_error(error: str | None) -> bool:
+    """Return True on fatal LLM auth/billing errors (401/402/403) that will fail every supplier."""
     if not error:
         return False
     lowered = error.lower()
-    return (
-        "status_code: 402" in lowered
-        or "in_flight_budget_exhausted" in lowered
-        or "insufficient credits" in lowered
+    return any(
+        marker in lowered
+        for marker in (
+            "status_code: 401",
+            "status_code: 402",
+            "status_code: 403",
+            "in_flight_budget_exhausted",
+            "insufficient credits",
+            "invalid api key",
+            "key expired",
+        )
     )
 
 
@@ -469,7 +476,7 @@ async def execute_pipeline_job(
                     suppliers_scraped=suppliers_scraped,
                     contacts_saved=contacts_saved,
                 )
-                if _is_llm_credit_error(trace.error):
+                if _is_fatal_llm_error(trace.error):
                     llm_halt_error = trace.error
                     break
         elif req.run_supplier_connect:
