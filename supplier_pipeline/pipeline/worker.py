@@ -1,6 +1,7 @@
 """Single-process asyncio.Queue sequential pipeline worker (no threads/locks)."""
 
 import asyncio
+import logging
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -43,6 +44,33 @@ TenderBaseFactory = Callable[[Settings], TenderBaseClient]
 ProgressFn = Callable[[dict[str, Any]], None]
 
 _MAX_LIVE_EVENTS = 40
+logger = logging.getLogger(__name__)
+
+
+def _build_scrape_log(run: JobStatusResponse, trace: SupplierRunTrace) -> dict[str, Any]:
+    """Map run metadata and a supplier trace to TenderBase's Endpoint 22 scrapeLog payload."""
+    return {
+        "jobId": run.job_id,
+        "endpoint": run.endpoint,
+        "resolvedMode": run.resolved_mode,
+        "dryRun": run.dry_run,
+        "llmModel": run.llm_model,
+        "inputTokens": trace.usage.input_tokens,
+        "outputTokens": trace.usage.output_tokens,
+        "totalTokens": trace.usage.total_tokens,
+        "requests": trace.usage.requests,
+        "toolCalls": trace.usage.tool_calls,
+        "serperCreditsUsed": trace.serper_credits_used,
+        "contactsKept": trace.contacts_kept,
+        "contactsFilteredHr": trace.contacts_filtered_hr,
+        "contactsFilteredGenericEmail": trace.contacts_filtered_generic_email,
+        "durationSec": trace.duration_sec,
+        "queriesRun": list(trace.queries_run),
+        "urlsScraped": list(trace.urls_scraped),
+        "contactIds": [c.contact_id for c in trace.contacts if c.contact_id is not None],
+        "connectResults": list(trace.supplier_connect_results),
+        "error": trace.error,
+    }
 
 
 def _job_mode_label(req: PipelineRequest) -> str:
@@ -252,7 +280,7 @@ async def execute_pipeline_job(
     )
     effective_dry_run = bool(req.dry_run)
 
-    update_run(
+    run_meta = update_run(
         settings.run_logs_dir,
         job_id,
         status="running",
@@ -368,13 +396,30 @@ async def execute_pipeline_job(
                         # Keep stored ContactRecord so supplier connect sees prior statuses.
                         connect_items.append((supplier, saved))
 
-                    if (
-                        trace.error is None
-                        and supplier.sup_id.isdigit()
-                        and int(supplier.sup_id) > 0
-                    ):
-                        processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
-                        await tb.mark_supplier_processed(supplier.sup_id, processed_code)
+                    trace = trace.model_copy(update={"contacts": saved_for_supplier})
+                    if supplier.sup_id.isdigit() and int(supplier.sup_id) > 0:
+                        if trace.error is None:
+                            processed_code: Literal[1, 2] = 1 if saved_for_supplier else 2
+                            await tb.mark_supplier_processed(
+                                supplier.sup_id,
+                                processed_code,
+                                scrape_log=_build_scrape_log(run_meta, trace),
+                            )
+                        else:
+                            # Keep isProcessed=0 on scrape error so TenderBase retries later.
+                            try:
+                                await tb.mark_supplier_processed(
+                                    supplier.sup_id,
+                                    None,
+                                    scrape_log=_build_scrape_log(run_meta, trace),
+                                )
+                            except Exception as log_exc:
+                                logger.warning(
+                                    "Failed to save error scrapeLog for supplier %s (job %s): %s",
+                                    supplier.sup_id,
+                                    job_id,
+                                    log_exc,
+                                )
                 except Exception as save_exc:
                     err_msg = (
                         f"{trace.error}; {save_exc}" if trace.error else str(save_exc)
@@ -392,7 +437,6 @@ async def execute_pipeline_job(
                     )
                     raise
 
-                trace = trace.model_copy(update={"contacts": saved_for_supplier})
                 append_supplier_trace(settings.run_logs_dir, job_id, trace)
                 _emit(
                     on_progress,
@@ -486,6 +530,26 @@ async def execute_pipeline_job(
                     )
                     for sup_id, contacts_list in sup_contacts.items()
                 ]
+            for trace in updated_traces:
+                if (
+                    trace.supplier_connect_results
+                    and trace.sup_id.isdigit()
+                    and int(trace.sup_id) > 0
+                ):
+                    try:
+                        # Omit isProcessed so ClickHouse merges by (supplierId, jobId).
+                        await tb.mark_supplier_processed(
+                            trace.sup_id,
+                            None,
+                            scrape_log=_build_scrape_log(current_run, trace),
+                        )
+                    except Exception as log_exc:
+                        logger.warning(
+                            "Failed to save connect scrapeLog for supplier %s (job %s): %s",
+                            trace.sup_id,
+                            job_id,
+                            log_exc,
+                        )
             final_status = "stopped_rate_limit" if summary.stopped_rate_limit else "completed"
             _emit(
                 on_progress,

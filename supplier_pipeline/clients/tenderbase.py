@@ -54,9 +54,13 @@ class TenderBaseClient(Protocol):
         ...
 
     async def mark_supplier_processed(
-        self, sup_id: str, is_processed: Literal[0, 1, 2]
+        self,
+        sup_id: str,
+        is_processed: Literal[0, 1, 2] | None = None,
+        *,
+        scrape_log: dict[str, Any] | None = None,
     ) -> None:
-        """Set supplier isProcessed flag (0=No, 1=Yes, 2=Not Found)."""
+        """Set supplier isProcessed flag (0=No, 1=Yes, 2=Not Found) and/or save scrapeLog."""
         ...
 
 
@@ -333,13 +337,24 @@ class HttpTenderBaseClient:
         return self._parse_template(resp.json())
 
     async def mark_supplier_processed(
-        self, sup_id: str, is_processed: Literal[0, 1, 2]
+        self,
+        sup_id: str,
+        is_processed: Literal[0, 1, 2] | None = None,
+        *,
+        scrape_log: dict[str, Any] | None = None,
     ) -> None:
+        if is_processed is None and scrape_log is None:
+            raise ValueError("At least one of is_processed or scrape_log must be provided")
         sup_int = self._require_positive_int_id(sup_id)
+        json_body: dict[str, Any] = {}
+        if is_processed is not None:
+            json_body["isProcessed"] = is_processed
+        if scrape_log is not None:
+            json_body["scrapeLog"] = scrape_log
         await self._request_with_retry(
             "PUT",
             f"{self._supplier_update_path.rstrip('/')}/{sup_int}",
-            json_body={"isProcessed": is_processed},
+            json_body=json_body,
         )
 
 
