@@ -38,6 +38,14 @@ _PIPELINE_EXAMPLES = {
         ),
         "value": {"sup_id": "347287"},
     },
+    "by_multiple_supplier_ids": {
+        "summary": "Option 3: Multiple Supplier IDs (Auto Scrape + Connect)",
+        "description": (
+            "Fetches each supplier via GET /api/supplier/{supplierId}. Scrapes only unprocessed "
+            "suppliers sequentially, then connects pending contacts in one job."
+        ),
+        "value": {"sup_id": ["347287", "347288"]},
+    },
     "manual_input": {
         "summary": "Option 3: Manual Supplier Input (mode='input')",
         "description": (
@@ -73,6 +81,14 @@ _SCRAPER_EXAMPLES = {
             "contacts=[]."
         ),
         "value": {"sup_id": "347287"},
+    },
+    "by_multiple_supplier_ids": {
+        "summary": "Option 3: Multiple Supplier IDs (Scrape Unprocessed)",
+        "description": (
+            "Fetches each supplier via GET /api/supplier/{supplierId} and scrapes all "
+            "unprocessed ones sequentially in one job."
+        ),
+        "value": {"sup_id": ["347287", "347288"]},
     },
     "manual_input": {
         "summary": "Option 3: Manual Supplier Input (mode='input')",
@@ -233,7 +249,8 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
         - **Returns `202`**: Poll `GET /status/{job_id}` for progress and final status.
         """
         payload = (FullPipelineRequest() if req is None else req).to_pipeline_request()
-        _validate_live_sup_id(payload.sup_id)
+        for sid in payload.effective_sup_ids():
+            _validate_live_sup_id(sid)
         return _enqueue_job(cfg, worker, payload, endpoint="/run-supplier-pipeline")
 
     @router.post(
@@ -256,7 +273,8 @@ def create_router(cfg: Settings, worker: PipelineWorker) -> APIRouter:
           or poll `GET /status/{job_id}` to inspect discovered contacts.
         """
         payload = (ScraperRequest() if req is None else req).to_pipeline_request()
-        _validate_live_sup_id(payload.sup_id)
+        for sid in payload.effective_sup_ids():
+            _validate_live_sup_id(sid)
         return _enqueue_job(cfg, worker, payload, endpoint="/run-scraper")
 
     @router.post(

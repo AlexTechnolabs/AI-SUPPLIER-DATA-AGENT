@@ -189,7 +189,7 @@ class SupplierConnectTemplate(BaseModel):
 def _validate_input_mode_targets(
     mode: str,
     suppliers: list[SupplierInput] | None,
-    sup_id: str | None = None,
+    sup_id: str | list[str] | None = None,
 ) -> None:
     if mode == "input" and not suppliers and not sup_id:
         raise ValueError("suppliers or sup_id must be provided when mode='input'")
@@ -224,7 +224,9 @@ class PipelineRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "PipelineRequest":
         # Explicit "input" mode has no TenderBase fallback, so require at least one target.
-        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
+        _validate_input_mode_targets(
+            self.mode, self.suppliers, self.effective_sup_ids() or None
+        )
         return self
 
     def resolve_mode(self) -> ResolvedMode:
@@ -279,11 +281,12 @@ class FullPipelineRequest(BaseModel):
             "unless 'suppliers' is provided."
         ),
     )
-    sup_id: str | None = Field(
+    sup_id: str | list[str] | None = Field(
         default=None,
         validation_alias=AliasChoices("sup_id", "supplierId"),
         description=(
-            "Optional TenderBase supplierId (e.g. '347287' or 347287): fetches supplier via "
+            "Optional TenderBase supplierId as a single ID (e.g. '347287' or 347287) or a list "
+            "of up to 50 IDs (e.g. ['347287', '347288']): fetches each via "
             "GET /api/supplier/{supplierId}; scrapes only when isProcessed=0 and contacts=[], "
             "then runs supplier connect."
         ),
@@ -331,17 +334,27 @@ class FullPipelineRequest(BaseModel):
     @field_validator("sup_id", mode="before")
     @classmethod
     def _coerce_sup_id(cls, value: object) -> object:
-        return _coerce_optional_sup_id(value)
+        return _coerce_sup_id_or_list(value)
+
+    def effective_sup_ids(self) -> list[str]:
+        """Return deduplicated supplier IDs from scalar or list sup_id in order."""
+        if isinstance(self.sup_id, list):
+            return _merge_str_ids(None, self.sup_id)
+        return _merge_str_ids(self.sup_id, None)
 
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "FullPipelineRequest":
-        if self.sup_id is not None:
+        if isinstance(self.sup_id, str):
             self.sup_id = self.sup_id.strip() or None
-        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
+        sups = self.effective_sup_ids()
+        if len(sups) > 50:
+            raise ValueError("sup_id list cannot exceed 50 suppliers per job")
+        _validate_input_mode_targets(self.mode, self.suppliers, sups or None)
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
         """Convert to a full scrape+supplier connect PipelineRequest."""
+        sups = self.effective_sup_ids()
         return PipelineRequest(
             mode=self.mode,
             suppliers=self.suppliers,
@@ -351,7 +364,8 @@ class FullPipelineRequest(BaseModel):
             run_supplier_connect=True,
             supplier_connect_limit=self.supplier_connect_limit,
             dry_run=self.dry_run,
-            sup_id=self.sup_id,
+            sup_id=sups[0] if len(sups) == 1 else None,
+            sup_ids=sups or None,
         )
 
 
@@ -386,11 +400,12 @@ class ScraperRequest(BaseModel):
             "unless 'suppliers' is provided."
         ),
     )
-    sup_id: str | None = Field(
+    sup_id: str | list[str] | None = Field(
         default=None,
         validation_alias=AliasChoices("sup_id", "supplierId"),
         description=(
-            "Optional TenderBase supplierId (e.g. '347287' or 347287): fetches supplier via "
+            "Optional TenderBase supplierId as a single ID (e.g. '347287' or 347287) or a list "
+            "of up to 50 IDs (e.g. ['347287', '347288']): fetches each via "
             "GET /api/supplier/{supplierId}; scrapes only when isProcessed=0 and contacts=[]."
         ),
     )
@@ -423,17 +438,27 @@ class ScraperRequest(BaseModel):
     @field_validator("sup_id", mode="before")
     @classmethod
     def _coerce_sup_id(cls, value: object) -> object:
-        return _coerce_optional_sup_id(value)
+        return _coerce_sup_id_or_list(value)
+
+    def effective_sup_ids(self) -> list[str]:
+        """Return deduplicated supplier IDs from scalar or list sup_id in order."""
+        if isinstance(self.sup_id, list):
+            return _merge_str_ids(None, self.sup_id)
+        return _merge_str_ids(self.sup_id, None)
 
     @model_validator(mode="after")
     def _validate_input_mode(self) -> "ScraperRequest":
-        if self.sup_id is not None:
+        if isinstance(self.sup_id, str):
             self.sup_id = self.sup_id.strip() or None
-        _validate_input_mode_targets(self.mode, self.suppliers, self.sup_id)
+        sups = self.effective_sup_ids()
+        if len(sups) > 50:
+            raise ValueError("sup_id list cannot exceed 50 suppliers per job")
+        _validate_input_mode_targets(self.mode, self.suppliers, sups or None)
         return self
 
     def to_pipeline_request(self) -> PipelineRequest:
         """Convert to a scrape-only PipelineRequest."""
+        sups = self.effective_sup_ids()
         return PipelineRequest(
             mode=self.mode,
             suppliers=self.suppliers,
@@ -442,7 +467,8 @@ class ScraperRequest(BaseModel):
             run_scrape=True,
             run_supplier_connect=False,
             supplier_connect_limit=self.supplier_limit,
-            sup_id=self.sup_id,
+            sup_id=sups[0] if len(sups) == 1 else None,
+            sup_ids=sups or None,
         )
 
 

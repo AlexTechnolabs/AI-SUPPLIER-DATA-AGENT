@@ -324,32 +324,32 @@ async def execute_pipeline_job(
         llm_halt_error: str | None = None
 
         if req.run_scrape:
-            if req.sup_id and not req.suppliers:
-                sup, existing_contacts = await tb.fetch_supplier_with_contacts(req.sup_id)
-                if sup.is_processed == 0 and not existing_contacts:
-                    suppliers, pages_fetched = [sup], 0
-                else:
-                    # Skip scraping when already processed or contacts exist (no duplicates).
-                    suppliers, pages_fetched = [], 0
-                    existing_trace = SupplierRunTrace(
-                        sup_id=sup.sup_id,
-                        supplier_name=sup.name,
-                        contacts_kept=len(existing_contacts),
-                        contacts=existing_contacts,
-                    )
-                    append_supplier_trace(settings.run_logs_dir, job_id, existing_trace)
-                    connect_items.extend((sup, c) for c in existing_contacts)
+            target_sup_ids = req.effective_sup_ids()
+            if target_sup_ids and not req.suppliers:
+                suppliers = []
+                pages_fetched = 0
+                for sid in target_sup_ids:
+                    sup, existing_contacts = await tb.fetch_supplier_with_contacts(sid)
+                    if sup.is_processed == 0 and not existing_contacts:
+                        suppliers.append(sup)
+                    else:
+                        # Skip scraping when already processed or contacts exist (no duplicates).
+                        existing_trace = SupplierRunTrace(
+                            sup_id=sup.sup_id,
+                            supplier_name=sup.name,
+                            contacts_kept=len(existing_contacts),
+                            contacts=existing_contacts,
+                        )
+                        append_supplier_trace(settings.run_logs_dir, job_id, existing_trace)
+                        connect_items.extend((sup, c) for c in existing_contacts)
             else:
                 suppliers, pages_fetched = await _collect_suppliers(req, tb, settings)
-            loaded_suppliers = (
-                suppliers
-                if suppliers
-                else (
-                    [SupplierInput(sup_id=req.sup_id, name=connect_items[0][0].name)]
-                    if connect_items and req.sup_id
-                    else []
-                )
-            )
+            loaded_suppliers: list[SupplierInput] = list(suppliers)
+            seen_loaded_ids = {s.sup_id for s in loaded_suppliers}
+            for sup, _ in connect_items:
+                if sup.sup_id not in seen_loaded_ids:
+                    seen_loaded_ids.add(sup.sup_id)
+                    loaded_suppliers.append(sup)
             _emit(
                 on_progress,
                 {
